@@ -248,6 +248,10 @@ impl WaylandWindow {
             .get_xdg_surface(&surface, &globals.qh, surface.id());
         let toplevel = xdg_surface.get_toplevel(&globals.qh, surface.id());
 
+        if let Some(title) = params.titlebar.as_ref().and_then(|bar| bar.title.as_ref()) {
+            toplevel.set_title(title.to_string());
+        }
+
         if params.kind == WindowKind::Floating {
             toplevel.set_parent(parent.as_ref());
         }

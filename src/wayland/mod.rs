@@ -64,6 +64,7 @@ pub fn is_session() -> bool {
 }
 
 mod capture;
+mod windows;
 use capture::{OutputLayout, capture};
 
 /// What the capture ended with.
@@ -82,6 +83,7 @@ struct Screen {
     name: String,
     logical: (i32, i32, i32, i32),
     image: RgbaImage,
+    targets: Vec<Rect>,
     /// Premultiplied BGRA rows ready for the buffer: the dimmed and the original capture.
     dimmed: Vec<u8>,
     bright: Vec<u8>,
@@ -161,15 +163,14 @@ impl App {
         self.screens.iter().position(|s| &s.surface == surface)
     }
 
-    /// Makes screen `index` the one being selected on. Each output is its own capture, so a
-    /// click on it selects the whole output (Wayland gives apps no window list to snap to).
+    /// Makes screen `index` the one being selected on.
     fn activate(&mut self, index: usize) {
         self.active = index;
         let screen = &self.screens[index];
         let size = (screen.image.width() as i32, screen.image.height() as i32);
         let last = self.last.as_ref().filter(|(name, _)| *name == screen.name).map(|(_, r)| *r);
         let slop = (3. * screen.k()).round() as i32;
-        self.sel.retarget(size, vec![[0, 0, size.0, size.1]], last, slop);
+        self.sel.retarget(size, screen.targets.clone(), last, slop);
     }
 
     /// The action bar layout and scale, in image pixels of the active screen.
@@ -483,7 +484,9 @@ pub fn run(quick: settings::QuickActions) -> Result<(), String> {
             }))
         })
         .unzip();
+    let windows = windows::snapshot(&layout);
     let shots = capture(&layout)?;
+    let windows = windows.recv_timeout(std::time::Duration::from_millis(30)).unwrap_or_default();
     let prep_span = crate::debug::span("wayland.prepare_screens");
     let shot_count = shots.len();
 
@@ -515,6 +518,7 @@ pub fn run(quick: settings::QuickActions) -> Result<(), String> {
         app.screens.push(Screen {
             name: shot.name,
             logical: shot.logical,
+            targets: windows::output_targets(&windows, shot.logical, shot.image.dimensions()),
             dimmed: to_bgra(&shot.image, true),
             bright: to_bgra(&shot.image, false),
             image: shot.image,

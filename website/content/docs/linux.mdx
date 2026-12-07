@@ -22,7 +22,7 @@ The capture screen covers every monitor at once, each at its own scale. Enquadre
 - On sway, Hyprland, and other wlroots compositors, Enquadre uses wlr-screencopy.
 - On GNOME and KDE, Enquadre uses the screenshot portal.
 
-A selection stays on the monitor where you start it. A click without a drag selects that whole monitor. Wayland does not let apps see other windows, so the capture screen has no window snapping.
+A selection stays on the monitor where you start it. On Mango, Sway, Hyprland, and versions of niri that expose window geometry, press `W` to toggle window snapping. Enquadre reads the geometry through `mmsg`, `swaymsg`, `hyprctl`, or `niri msg`. Hover to highlight a window and click to select it. A click outside a window, or a click with snapping off, selects the whole monitor. Other Wayland compositors also support region and whole-monitor selection.
 
 When the GNOME permission dialog asks what to share, choose the entire screen. Enquadre rejects a window share or an area share, because it cannot match that image to the monitor layout.
 

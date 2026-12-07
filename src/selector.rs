@@ -284,8 +284,14 @@ impl Selector {
         let region = self.rect();
         let extent = (region[2] - region[0]).max(region[3] - region[1]);
         // Resolve a click from where it started, even if there was no hover event.
-        let target = if moved.max(extent) <= self.slop && (self.snap || self.click_output) {
-            self.target_at(self.press)
+        let target = if moved.max(extent) <= self.slop {
+            if self.snap {
+                self.target_at(self.press)
+            } else if self.click_output {
+                Some([0, 0, self.size.0, self.size.1])
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -476,7 +482,7 @@ mod tests {
         let mut s = selector();
         s.snap = false;
         s.instant = true;
-        s.retarget((120, 90), vec![[0, 0, 120, 90]], None, 3);
+        s.retarget((120, 90), vec![[10, 10, 50, 50], [0, 0, 120, 90]], None, 3);
         s.pointer_down((20, 20), None);
         assert_eq!(s.pointer_up((20, 20), None), Response::Quick);
         assert_eq!(s.rect(), [0, 0, 120, 90]);

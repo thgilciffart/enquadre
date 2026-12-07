@@ -1,9 +1,12 @@
-use super::Texture;
+use super::{Texture, damage::monochrome_bounds};
 use crate::{
     Background, BackgroundTag, BorderStyle, Bounds, ColorSpace, Corners, Hsla, MonochromeSprite,
     Path, PolychromeSprite, Quad, ScaledPixels, Shadow, Underline,
 };
-use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
+use std::{
+    collections::VecDeque,
+    f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI},
+};
 
 type Color = [f32; 4];
 type Rect = [f32; 4];
@@ -187,21 +190,62 @@ pub(super) struct Frame<'a> {
     pub pixels: &'a mut [u32],
     pub width: usize,
     pub height: usize,
+    pub clip: [usize; 4],
+}
+
+#[derive(Default)]
+pub(super) struct ShadowCache(VecDeque<ShadowMask>);
+
+#[derive(PartialEq)]
+struct ShadowKey {
+    bounds: Rect,
+    corners: [f32; 4],
+    sigma: f32,
+    pixels: [usize; 4],
+}
+
+struct ShadowMask {
+    key: ShadowKey,
+    alpha: Vec<f32>,
+}
+
+impl ShadowCache {
+    fn get(&mut self, key: ShadowKey, alpha: impl Fn(f32, f32) -> f32) -> &[f32] {
+        if let Some(index) = self.0.iter().position(|mask| mask.key == key) {
+            let mask = self.0.remove(index).unwrap();
+            self.0.push_front(mask);
+        } else {
+            let [x0, y0, x1, y1] = key.pixels;
+            let mut coverage = Vec::with_capacity((x1 - x0) * (y1 - y0));
+            for y in y0..y1 {
+                coverage.extend((x0..x1).map(|x| alpha(x as f32 + 0.5, y as f32 + 0.5)));
+            }
+            self.0.push_front(ShadowMask {
+                key,
+                alpha: coverage,
+            });
+            self.0.truncate(6);
+        }
+        &self.0.front().unwrap().alpha
+    }
 }
 
 impl Frame<'_> {
+    fn pixel_bounds(&self, bounds: Rect, mask: Rect) -> [usize; 4] {
+        let edge = |value: f32, limit: usize| ((value - 0.5).ceil() as usize).min(limit);
+        [
+            edge(bounds[0].max(mask[0]), self.width).max(self.clip[0]),
+            edge(bounds[1].max(mask[1]), self.height).max(self.clip[1]),
+            edge((bounds[0] + bounds[2]).min(mask[0] + mask[2]), self.width).min(self.clip[2]),
+            edge((bounds[1] + bounds[3]).min(mask[1] + mask[3]), self.height).min(self.clip[3]),
+        ]
+    }
+
     /// Shade only covered pixel centers. Storage is native premultiplied ARGB8888.
     fn shade(&mut self, bounds: Rect, mask: Rect, color: impl Fn(f32, f32) -> Color) {
-        let x0 = (bounds[0].max(mask[0]) - 0.5).ceil().max(0.0) as usize;
-        let y0 = (bounds[1].max(mask[1]) - 0.5).ceil().max(0.0) as usize;
-        let x1 = ((bounds[0] + bounds[2]).min(mask[0] + mask[2]) - 0.5)
-            .ceil()
-            .max(0.0) as usize;
-        let y1 = ((bounds[1] + bounds[3]).min(mask[1] + mask[3]) - 0.5)
-            .ceil()
-            .max(0.0) as usize;
-        for y in y0..y1.min(self.height) {
-            for x in x0..x1.min(self.width) {
+        let [x0, y0, x1, y1] = self.pixel_bounds(bounds, mask);
+        for y in y0..y1 {
+            for x in x0..x1 {
                 let c = color(x as f32 + 0.5, y as f32 + 0.5);
                 let a = c[3].clamp(0.0, 1.0);
                 if a == 0.0 {
@@ -231,7 +275,25 @@ impl Frame<'_> {
             q.border_widths.bottom.0,
             q.border_widths.left.0,
         ];
-        self.shade(b, rect(q.content_mask.bounds), |x, y| {
+        let mask = rect(q.content_mask.bounds);
+        if q.background.tag == BackgroundTag::Solid
+            && paint.solid[3] == 1.0
+            && corners == [0.0; 4]
+            && widths == [0.0; 4]
+            && b.iter().all(|coordinate| coordinate.fract() == 0.0)
+        {
+            let [x0, y0, x1, y1] = self.pixel_bounds(b, mask);
+            let channel = |i: usize| (paint.solid[i].clamp(0.0, 1.0) * 255.0).round() as u32;
+            let pixel = 0xff000000 | channel(0) << 16 | channel(1) << 8 | channel(2);
+            if x0 < x1 {
+                for y in y0..y1 {
+                    let row = y * self.width;
+                    self.pixels[row + x0..row + x1].fill(pixel);
+                }
+            }
+            return;
+        }
+        self.shade(b, mask, |x, y| {
             let background = paint.color(x, y);
             let cx = x - b[0] - b[2] * 0.5;
             let cy = y - b[1] - b[3] * 0.5;
@@ -278,51 +340,106 @@ impl Frame<'_> {
         });
     }
 
-    pub fn shadow(&mut self, shadow: &Shadow) {
+    pub fn shadow(&mut self, shadow: &Shadow, cache: &mut ShadowCache) {
         let b = rect(shadow.bounds);
         let sigma = shadow.blur_radius.0;
         let corners = radii(shadow.corner_radii);
         let color = rgba(shadow.color);
         let margin = 3.0 * sigma;
-        self.shade(
-            [
-                b[0] - margin,
-                b[1] - margin,
-                b[2] + 2.0 * margin,
-                b[3] + 2.0 * margin,
-            ],
-            rect(shadow.content_mask.bounds),
-            |x, y| {
-                if sigma <= 0.0 {
-                    let mut c = color;
-                    c[3] *= (0.5 - round_distance(x, y, b, corners)).clamp(0.0, 1.0);
-                    return c;
-                }
-                let cx = x - b[0] - b[2] * 0.5;
-                let cy = y - b[1] - b[3] * 0.5;
-                let r = radius(cx, cy, corners);
-                let low = cy - b[3] * 0.5;
-                let high = cy + b[3] * 0.5;
-                let start = (-margin).clamp(low, high);
-                let end = margin.clamp(low, high);
-                let step = (end - start) * 0.25;
-                let mut alpha = 0.0;
-                for i in 0..4 {
-                    let y = start + step * (i as f32 + 0.5);
-                    let delta = (b[3] * 0.5 - r - (cy - y).abs()).min(0.0);
-                    let curved = b[2] * 0.5 - r + (r * r - delta * delta).max(0.0).sqrt();
-                    let blur = 0.5
-                        * (erf((cx + curved) * FRAC_1_SQRT_2 / sigma)
-                            - erf((cx - curved) * FRAC_1_SQRT_2 / sigma));
-                    alpha += blur * (-y * y / (2.0 * sigma * sigma)).exp()
-                        / ((2.0 * PI).sqrt() * sigma)
-                        * step;
-                }
+        let bounds = [
+            b[0] - margin,
+            b[1] - margin,
+            b[2] + 2.0 * margin,
+            b[3] + 2.0 * margin,
+        ];
+        let mask = rect(shadow.content_mask.bounds);
+        if sigma > 0.0 && corners == [0.0; 4] {
+            // A rectangular shadow separates into horizontal and vertical coverage. The
+            // expensive Gaussian math runs once per row and column instead of per pixel.
+            let [x0, y0, x1, y1] = self.pixel_bounds(bounds, mask);
+            let horizontal: Vec<_> = (x0..x1)
+                .map(|x| {
+                    let dx = x as f32 + 0.5 - b[0];
+                    0.5 * (erf(dx * FRAC_1_SQRT_2 / sigma)
+                        - erf((dx - b[2]) * FRAC_1_SQRT_2 / sigma))
+                })
+                .collect();
+            let vertical: Vec<_> = (y0..y1)
+                .map(|y| {
+                    let dy = y as f32 + 0.5 - b[1];
+                    let low = dy - b[3];
+                    let high = dy;
+                    let start = (-margin).clamp(low, high);
+                    let step = (margin.clamp(low, high) - start) * 0.25;
+                    (0..4)
+                        .map(|i| {
+                            let sample = start + step * (i as f32 + 0.5);
+                            (-sample * sample / (2.0 * sigma * sigma)).exp()
+                                / ((2.0 * PI).sqrt() * sigma)
+                                * step
+                        })
+                        .sum::<f32>()
+                })
+                .collect();
+            self.shade(bounds, mask, |x, y| {
+                let mut shaded = color;
+                shaded[3] *= horizontal[x as usize - x0] * vertical[y as usize - y0];
+                shaded
+            });
+            return;
+        }
+        let coverage = |x, y| {
+            if sigma <= 0.0 {
+                return (0.5 - round_distance(x, y, b, corners)).clamp(0.0, 1.0);
+            }
+            let cx = x - b[0] - b[2] * 0.5;
+            let cy = y - b[1] - b[3] * 0.5;
+            let r = radius(cx, cy, corners);
+            let low = cy - b[3] * 0.5;
+            let high = cy + b[3] * 0.5;
+            let start = (-margin).clamp(low, high);
+            let end = margin.clamp(low, high);
+            let step = (end - start) * 0.25;
+            let mut alpha = 0.0;
+            for i in 0..4 {
+                let y = start + step * (i as f32 + 0.5);
+                let delta = (b[3] * 0.5 - r - (cy - y).abs()).min(0.0);
+                let curved = b[2] * 0.5 - r + (r * r - delta * delta).max(0.0).sqrt();
+                let blur = 0.5
+                    * (erf((cx + curved) * FRAC_1_SQRT_2 / sigma)
+                        - erf((cx - curved) * FRAC_1_SQRT_2 / sigma));
+                alpha += blur * (-y * y / (2.0 * sigma * sigma)).exp()
+                    / ((2.0 * PI).sqrt() * sigma)
+                    * step;
+            }
+            alpha
+        };
+        let pixels @ [x0, y0, x1, y1] = self.pixel_bounds(bounds, mask);
+        let width = x1.saturating_sub(x0);
+        let area = width * y1.saturating_sub(y0);
+        // The rounded shadows under the dock and tooltips stay the same across redraws.
+        if sigma > 0.0 && (16_384..=1_048_576).contains(&area) {
+            let alpha = cache.get(
+                ShadowKey {
+                    bounds: b,
+                    corners,
+                    sigma,
+                    pixels,
+                },
+                coverage,
+            );
+            self.shade(bounds, mask, |x, y| {
                 let mut c = color;
-                c[3] *= alpha;
+                c[3] *= alpha[(y as usize - y0) * width + x as usize - x0];
                 c
-            },
-        );
+            });
+        } else {
+            self.shade(bounds, mask, |x, y| {
+                let mut c = color;
+                c[3] *= coverage(x, y);
+                c
+            });
+        }
     }
 
     pub fn underline(&mut self, line: &Underline) {
@@ -350,7 +467,39 @@ impl Frame<'_> {
     pub fn poly_sprite(&mut self, sprite: &PolychromeSprite, texture: &Texture) {
         let b = rect(sprite.bounds);
         let corners = radii(sprite.corner_radii);
-        self.shade(b, rect(sprite.content_mask.bounds), |x, y| {
+        let mask = rect(sprite.content_mask.bounds);
+        let (width, height) = (b[2] as usize, b[3] as usize);
+        let [x0, y0, x1, y1] = self.pixel_bounds(b, mask);
+        // Resample a large opaque image only when its scale changes. Toolbar hover and
+        // panning then copy the visible rows from the same texture.
+        if texture.opaque
+            && sprite.opacity == 1.0
+            && !sprite.grayscale
+            && corners == [0.0; 4]
+            && b.iter().all(|coordinate| coordinate.fract() == 0.0)
+            && width
+                .checked_mul(height)
+                .is_some_and(|area| (65_536..=8_388_608).contains(&area))
+            && x0 < x1
+            && y0 < y1
+        {
+            let mut scaled = texture.scaled.borrow_mut();
+            if scaled
+                .as_ref()
+                .is_none_or(|cached| cached.size != (width, height))
+            {
+                *scaled = Some(texture.scale_opaque(width, height));
+            }
+            let pixels = &scaled.as_ref().unwrap().pixels;
+            let offset_x = (x0 as isize - b[0] as isize) as usize;
+            for y in y0..y1 {
+                let row = y * self.width;
+                let src = (y as isize - b[1] as isize) as usize * width + offset_x;
+                self.pixels[row + x0..row + x1].copy_from_slice(&pixels[src..src + x1 - x0]);
+            }
+            return;
+        }
+        self.shade(b, mask, |x, y| {
             let mut color = texture.sample(
                 (x - b[0]) / b[2] * texture.width as f32,
                 (y - b[1]) / b[3] * texture.height as f32,
@@ -377,25 +526,9 @@ impl Frame<'_> {
         if det == 0.0 {
             return;
         }
-        let mut edges = [
-            f32::INFINITY,
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-            f32::NEG_INFINITY,
-        ];
-        for x in [b[0], b[0] + b[2]] {
-            for y in [b[1], b[1] + b[3]] {
-                let tx = m[0][0] * x + m[0][1] * y + t[0];
-                let ty = m[1][0] * x + m[1][1] * y + t[1];
-                edges[0] = edges[0].min(tx);
-                edges[1] = edges[1].min(ty);
-                edges[2] = edges[2].max(tx);
-                edges[3] = edges[3].max(ty);
-            }
-        }
         let color = rgba(sprite.color);
         self.shade(
-            [edges[0], edges[1], edges[2] - edges[0], edges[3] - edges[1]],
+            rect(monochrome_bounds(sprite)),
             rect(sprite.content_mask.bounds),
             |x, y| {
                 let dx = x - t[0];
@@ -419,12 +552,12 @@ impl Frame<'_> {
     pub fn path(&mut self, path: &Path<ScaledPixels>) {
         let b = rect(path.bounds);
         let mask = rect(path.content_mask.bounds);
-        let left = b[0].max(mask[0]).floor().max(0.0) as usize;
-        let top = b[1].max(mask[1]).floor().max(0.0) as usize;
+        let left = (b[0].max(mask[0]).floor() as usize).max(self.clip[0]);
+        let top = (b[1].max(mask[1]).floor() as usize).max(self.clip[1]);
         let right = (b[0] + b[2]).min(mask[0] + mask[2]).ceil().max(0.0) as usize;
         let bottom = (b[1] + b[3]).min(mask[1] + mask[3]).ceil().max(0.0) as usize;
-        let right = right.min(self.width);
-        let bottom = bottom.min(self.height);
+        let right = right.min(self.clip[2]);
+        let bottom = bottom.min(self.clip[3]);
         if right <= left || bottom <= top {
             return;
         }
@@ -701,6 +834,7 @@ mod tests {
             pixels: &mut pixels,
             width: 4,
             height: 4,
+            clip: [0, 0, 4, 4],
         };
         let mut quad = Quad {
             bounds: bounds(0., 0., 4., 4.),
@@ -723,10 +857,13 @@ mod tests {
 
     #[test]
     fn image_pixels_keep_bgra_order_and_native_resolution() {
-        let texture = Texture {
+        let mut texture = Texture {
             width: 2,
             height: 2,
+            clip: [0, 0, 2, 2],
             kind: AtlasTextureKind::Polychrome,
+            opaque: true,
+            scaled: Default::default(),
             bytes: vec![
                 180, 130, 80, 255, 0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255,
             ],
@@ -737,7 +874,7 @@ mod tests {
             width: 2,
             height: 2,
         };
-        let sprite = PolychromeSprite {
+        let mut sprite = PolychromeSprite {
             order: 0,
             pad: 0,
             grayscale: false,
@@ -759,6 +896,29 @@ mod tests {
         };
         frame.poly_sprite(&sprite, &texture);
         assert_eq!(pixels, vec![0xff5082b4, 0xffff0000, 0xff00ff00, 0xff0000ff]);
+
+        // A large sprite clipped to the viewport should sample the same pixels with or
+        // without the cache, including after translating it without changing its scale.
+        sprite.content_mask.bounds = bounds(0., 0., 2., 2.);
+        for offset in [-32., -96.] {
+            sprite.bounds = bounds(offset, -64., 512., 384.);
+            let render = |texture: &Texture| {
+                let mut pixels = [0; 4];
+                Frame {
+                    pixels: &mut pixels,
+                    width: 2,
+                    height: 2,
+                    clip: [0, 0, 2, 2],
+                }
+                .poly_sprite(&sprite, texture);
+                pixels
+            };
+            texture.opaque = true;
+            let cached = render(&texture);
+            assert!(texture.scaled.borrow().is_some());
+            texture.opaque = false;
+            assert_eq!(render(&texture), cached);
+        }
     }
 
     #[test]
@@ -777,6 +937,7 @@ mod tests {
             pixels: &mut pixels,
             width: 6,
             height: 6,
+            clip: [0, 0, 6, 6],
         }
         .path(&path);
         assert_eq!(pixels, vec![0x80800000; 36]);
@@ -804,6 +965,7 @@ mod tests {
             pixels: &mut pixels,
             width: 12,
             height: 12,
+            clip: [0, 0, 12, 12],
         }
         .quad(&quad);
         assert_eq!(pixels[0], 0);

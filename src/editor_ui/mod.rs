@@ -284,6 +284,8 @@ pub fn preferred_size((width, height): (u32, u32), scale: f32) -> (f32, f32) {
 pub fn window_options(bounds: Bounds<Pixels>) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
+        #[cfg(target_os = "linux")]
+        app_id: Some("dev.micr.enquadre.editor".into()),
         window_min_size: Some(size(px(MIN_WIDTH), px(MIN_HEIGHT))),
         titlebar: Some(TitlebarOptions {
             title: Some("Enquadre".into()),

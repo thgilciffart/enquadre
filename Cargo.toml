@@ -117,3 +117,7 @@ lto = "fat"
 codegen-units = 1
 # Size-optimize the application and its dependencies.
 opt-level = "z"
+
+# The Linux software renderer rasterizes the entire editor on each redraw.
+[profile.dist.package.gpui]
+opt-level = 3
