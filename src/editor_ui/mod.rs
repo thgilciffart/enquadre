@@ -23,15 +23,16 @@ use actions::Action;
 use canvas::rgb_to_hsv;
 use gpui::prelude::*;
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Bounds, BoxShadow, FocusHandle, FontWeight, Hsla, KeyDownEvent,
-    MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage, ScrollWheelEvent, SharedString, TitlebarOptions, Window,
-    WindowBounds, WindowControlArea, WindowOptions, canvas, div, fill, linear_color_stop, linear_gradient, point, px,
-    rgb, rgba, size,
+    Animation, AnimationExt, AnyElement, App, Bounds, BoxShadow, ElementInputHandler, EntityInputHandler, FocusHandle,
+    FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    RenderImage, ScrollWheelEvent, SharedString, TitlebarOptions, UTF16Selection, Window, WindowBounds,
+    WindowControlArea, WindowOptions, canvas, div, fill, linear_color_stop, linear_gradient, point, px, rgb, rgba,
+    size,
 };
 use image::RgbaImage;
 use std::{
     cell::Cell,
+    ops::Range,
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
@@ -328,6 +329,227 @@ struct OcrPrompt {
     error: Option<String>,
 }
 
+/// Active text-annotation edit state. Byte ranges are UTF-8 offsets into that shape's text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TextEdit {
+    pub(super) index: usize,
+    /// Caret (empty range) or active IME conversion clause range.
+    pub(super) selected: Range<usize>,
+    /// Uncommitted IME preedit (composition) range, or `None` when not composing.
+    pub(super) marked: Option<Range<usize>>,
+}
+
+impl TextEdit {
+    pub(super) fn at_end(index: usize, text: &str) -> Self {
+        let end = text.len();
+        Self {
+            index,
+            selected: end..end,
+            marked: None,
+        }
+    }
+
+    pub(super) fn replace_text(
+        &mut self,
+        text: &mut String,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+    ) {
+        let range = range_utf16
+            .as_ref()
+            .map(|r| range_from_utf16(text, r))
+            .or_else(|| self.marked.as_ref().map(|r| clamp_range(text, r.clone())))
+            .unwrap_or_else(|| clamp_range(text, self.selected.clone()));
+        text.replace_range(range.clone(), new_text);
+        let cursor = range.start + new_text.len();
+        self.selected = cursor..cursor;
+        self.marked = None;
+    }
+
+    pub(super) fn replace_and_mark_text(
+        &mut self,
+        text: &mut String,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_utf16: Option<Range<usize>>,
+    ) {
+        let range = range_utf16
+            .as_ref()
+            .map(|r| range_from_utf16(text, r))
+            .or_else(|| self.marked.as_ref().map(|r| clamp_range(text, r.clone())))
+            .unwrap_or_else(|| clamp_range(text, self.selected.clone()));
+        text.replace_range(range.clone(), new_text);
+        let marked_end = range.start + new_text.len();
+        // Keep marked None when empty so platform IME layers do not stay stuck in composing mode.
+        self.marked = (!new_text.is_empty()).then_some(range.start..marked_end);
+        self.selected = match new_selected_utf16 {
+            Some(rel_utf16) => {
+                let rel = range_from_utf16(new_text, &rel_utf16);
+                (range.start + rel.start)..(range.start + rel.end)
+            }
+            None => marked_end..marked_end,
+        };
+    }
+
+    pub(super) fn unmark(&mut self) -> bool {
+        let Some(marked) = self.marked.take() else {
+            return false;
+        };
+        // Collapse any active conversion-clause selection to the end of the committed text.
+        self.selected = marked.end..marked.end;
+        true
+    }
+
+    pub(super) fn backspace(&mut self, text: &mut String) -> bool {
+        let sel = clamp_range(text, self.selected.clone());
+        let del = if sel.start < sel.end {
+            sel
+        } else if sel.start > 0 {
+            prev_char_boundary(text, sel.start)..sel.start
+        } else {
+            return false;
+        };
+        text.replace_range(del.clone(), "");
+        self.selected = del.start..del.start;
+        self.marked = None;
+        true
+    }
+
+    pub(super) fn delete_forward(&mut self, text: &mut String) -> bool {
+        let sel = clamp_range(text, self.selected.clone());
+        let del = if sel.start < sel.end {
+            sel
+        } else if sel.end < text.len() {
+            sel.end..next_char_boundary(text, sel.end)
+        } else {
+            return false;
+        };
+        text.replace_range(del.clone(), "");
+        self.selected = del.start..del.start;
+        self.marked = None;
+        true
+    }
+
+    pub(super) fn move_left(&mut self, text: &str) -> bool {
+        let sel = clamp_range(text, self.selected.clone());
+        let target = if sel.start < sel.end {
+            sel.start
+        } else {
+            prev_char_boundary(text, sel.start)
+        };
+        let next = target..target;
+        let changed = self.selected != next;
+        self.selected = next;
+        changed
+    }
+
+    pub(super) fn move_right(&mut self, text: &str) -> bool {
+        let sel = clamp_range(text, self.selected.clone());
+        let target = if sel.start < sel.end {
+            sel.end
+        } else {
+            next_char_boundary(text, sel.end)
+        };
+        let next = target..target;
+        let changed = self.selected != next;
+        self.selected = next;
+        changed
+    }
+
+    pub(super) fn move_line_start(&mut self, text: &str) -> bool {
+        let sel = clamp_range(text, self.selected.clone());
+        let start = text[..sel.start].rfind('\n').map_or(0, |i| i + 1);
+        let next = start..start;
+        let changed = self.selected != next;
+        self.selected = next;
+        changed
+    }
+
+    pub(super) fn move_line_end(&mut self, text: &str) -> bool {
+        let sel = clamp_range(text, self.selected.clone());
+        let end = text[sel.end..].find('\n').map_or(text.len(), |i| sel.end + i);
+        let next = end..end;
+        let changed = self.selected != next;
+        self.selected = next;
+        changed
+    }
+
+    pub(super) fn text_for_range(&self, text: &str, range_utf16: Range<usize>) -> (String, Range<usize>) {
+        let range = range_from_utf16(text, &range_utf16);
+        let adjusted = range_to_utf16(text, &range);
+        (text[range].to_owned(), adjusted)
+    }
+
+    pub(super) fn selected_utf16(&self, text: &str) -> Range<usize> {
+        let range = clamp_range(text, self.selected.clone());
+        range_to_utf16(text, &range)
+    }
+
+    pub(super) fn marked_utf16(&self, text: &str) -> Option<Range<usize>> {
+        self.marked
+            .as_ref()
+            .map(|r| range_to_utf16(text, &clamp_range(text, r.clone())))
+    }
+}
+
+fn clamp_boundary(text: &str, offset: usize) -> usize {
+    let mut offset = offset.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
+}
+
+fn clamp_range(text: &str, range: Range<usize>) -> Range<usize> {
+    let start = clamp_boundary(text, range.start);
+    let end = clamp_boundary(text, range.end);
+    start.min(end)..start.max(end)
+}
+
+fn prev_char_boundary(text: &str, offset: usize) -> usize {
+    let offset = clamp_boundary(text, offset);
+    text[..offset]
+        .char_indices()
+        .next_back()
+        .map_or(0, |(i, _)| i)
+}
+
+fn next_char_boundary(text: &str, offset: usize) -> usize {
+    let offset = clamp_boundary(text, offset);
+    text[offset..]
+        .chars()
+        .next()
+        .map_or(offset, |ch| offset + ch.len_utf8())
+}
+
+fn offset_from_utf16(text: &str, offset: usize) -> usize {
+    let mut utf8 = 0;
+    let mut utf16 = 0;
+    for ch in text.chars() {
+        if utf16 + ch.len_utf16() > offset {
+            break;
+        }
+        utf16 += ch.len_utf16();
+        utf8 += ch.len_utf8();
+    }
+    utf8
+}
+
+fn offset_to_utf16(text: &str, offset: usize) -> usize {
+    let offset = clamp_boundary(text, offset);
+    text[..offset].encode_utf16().count()
+}
+
+fn range_from_utf16(text: &str, range: &Range<usize>) -> Range<usize> {
+    let start = offset_from_utf16(text, range.start);
+    let end = offset_from_utf16(text, range.end);
+    start.min(end)..start.max(end)
+}
+
+fn range_to_utf16(text: &str, range: &Range<usize>) -> Range<usize> {
+    offset_to_utf16(text, range.start)..offset_to_utf16(text, range.end)
+}
+
 /// Pointer gesture in progress. Points are in oriented image space.
 #[derive(Clone, Copy, Debug)]
 enum Drag {
@@ -367,8 +589,8 @@ pub struct EditorView {
     aspect: usize,
     format: Format,
     selected: Option<usize>,
-    /// Text shape receiving keystrokes; its edit is one undo step.
-    typing: Option<usize>,
+    /// Text shape receiving keyboard and IME input; its edit is one undo step.
+    typing: Option<TextEdit>,
     drag: Drag,
     /// Logical pixels per output pixel. `None` fits the image to the stage.
     zoom: Option<f32>,
@@ -631,7 +853,7 @@ impl EditorView {
     /// Adds a pasted or dropped picture as an image layer around `center` (oriented space),
     /// selected and ready to move with the Select tool.
     fn add_layer(&mut self, pixels: RgbaImage, center: Pt, window: &mut Window, cx: &mut Context<Self>) {
-        self.finish_text();
+        self.finish_text(window);
         self.drag = Drag::None;
         self.selected = Some(self.model.add_layer(pixels, center));
         self.set_tool(Tool::Select, window, cx);
@@ -673,11 +895,77 @@ impl EditorView {
         self.frame.clone().expect("frame was just rendered")
     }
 
-    /// Finishes typing: empty text disappears, anything else becomes one undo step.
-    fn finish_text(&mut self) {
-        if let Some(index) = self.typing.take() {
-            if self.model.doc().shapes.get(index).is_some_and(|s| !s.is_visible()) {
-                self.model.edit().shapes.remove(index);
+    /// Starts editing text shape `index` with the caret at the end of its content.
+    /// A same-shape re-entry is a no-op so double-clicking does not discard active composition.
+    pub(super) fn begin_typing(&mut self, index: usize, window: &Window) {
+        if self.typing_index() == Some(index) {
+            return;
+        }
+        self.finish_text(window);
+        let len = match self.model.doc().shapes.get(index).map(|s| &s.kind) {
+            Some(Kind::Text(_, text)) => text.len(),
+            _ => return,
+        };
+        self.typing = Some(TextEdit {
+            index,
+            selected: len..len,
+            marked: None,
+        });
+        self.model.edit();
+    }
+
+    /// Commits any in-progress IME composition into the current text shape and discards the
+    /// native OS preedit state before suspending or moving focus away from the text handler.
+    pub(super) fn commit_composition(&mut self, window: &Window) {
+        if let Some(edit) = &mut self.typing {
+            edit.unmark();
+            window.reset_ime();
+        }
+    }
+
+    pub(super) fn typing_index(&self) -> Option<usize> {
+        self.typing.as_ref().map(|edit| edit.index)
+    }
+
+    pub(super) fn active_text(&self) -> Option<(&TextEdit, &str)> {
+        let edit = self.typing.as_ref()?;
+        match self.model.doc().shapes.get(edit.index).map(|s| &s.kind) {
+            Some(Kind::Text(_, text)) => Some((edit, text.as_str())),
+            _ => None,
+        }
+    }
+
+    pub(super) fn edit_active_text(&mut self, f: impl FnOnce(&mut TextEdit, &mut String) -> bool) -> bool {
+        let Some(edit) = &mut self.typing else {
+            return false;
+        };
+        let index = edit.index;
+        if index >= self.model.doc().shapes.len() {
+            return false;
+        }
+        if let Kind::Text(_, text) = &mut self.model.edit().shapes[index].kind {
+            f(edit, text)
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn move_active_caret(&mut self, f: impl FnOnce(&mut TextEdit, &str) -> bool) -> bool {
+        let Some(edit) = &mut self.typing else {
+            return false;
+        };
+        let Some(Kind::Text(_, text)) = self.model.doc().shapes.get(edit.index).map(|s| &s.kind) else {
+            return false;
+        };
+        f(edit, text)
+    }
+
+    /// Finishes typing: ends native OS IME composition, drops empty text, and commits one undo step.
+    fn finish_text(&mut self, window: &Window) {
+        if let Some(edit) = self.typing.take() {
+            window.reset_ime();
+            if self.model.doc().shapes.get(edit.index).is_some_and(|s| !s.is_visible()) {
+                self.model.edit().shapes.remove(edit.index);
                 self.selected = None;
             }
             self.model.commit();
@@ -735,7 +1023,7 @@ impl EditorView {
     }
 
     fn set_tool(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
-        self.finish_text();
+        self.finish_text(window);
         if tool == Tool::Frame && !self.model.doc().frame.enabled {
             // The first visit turns the frame on, since that is what the tool is for.
             self.model.edit().frame.enabled = true;
@@ -801,6 +1089,14 @@ impl Render for EditorView {
         .w_full()
         .bottom_0();
 
+        let ime_active = self.typing.is_some()
+            && !self.shortcuts
+            && self.ocr_prompt.is_none()
+            && !self.format_menu
+            && self.sampling_return.is_none()
+            && !self.hex_focus.is_focused(window);
+        let focus = self.focus.clone();
+        let entity = cx.entity();
         let cursor_cross = !matches!(self.tool, Tool::Select | Tool::Frame);
         let picture = div()
             .absolute()
@@ -816,7 +1112,10 @@ impl Render for EditorView {
                     spread_radius: px(0.),
                 }])
             })
-            .child(canvas(|_, _, _| {}, move |bounds, _, window, _| {
+            .child(canvas(|_, _, _| {}, move |bounds, _, window, cx| {
+                if ime_active {
+                    window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
+                }
                 if let Err(error) = window.paint_image(bounds, Default::default(), frame, 0, false) {
                     eprintln!("Could not paint the editor image: {error}");
                 }
@@ -874,6 +1173,9 @@ impl Render for EditorView {
                     this.apply(Action::Zoom(direction), window, cx);
                 } else if this.zoom.is_some() {
                     this.pan += delta;
+                    if this.typing.is_some() {
+                        window.invalidate_character_coordinates();
+                    }
                     cx.notify();
                 }
             }))
@@ -897,6 +1199,129 @@ impl Render for EditorView {
             format!("{}x{} shapes={shapes}", self.frame_size.0, self.frame_size.1)
         });
         view
+    }
+}
+
+impl EntityInputHandler for EditorView {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let (edit, text) = self.active_text()?;
+        let (slice, adjusted) = edit.text_for_range(text, range_utf16);
+        *adjusted_range = Some(adjusted);
+        Some(slice)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let (edit, text) = self.active_text()?;
+        Some(UTF16Selection {
+            range: edit.selected_utf16(text),
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        let (edit, text) = self.active_text()?;
+        edit.marked_utf16(text)
+    }
+
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.typing.as_mut().is_some_and(TextEdit::unmark) {
+            window.invalidate_character_coordinates();
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.input();
+        if self.edit_active_text(|edit, buf| {
+            edit.replace_text(buf, range_utf16, text);
+            true
+        }) {
+            window.invalidate_character_coordinates();
+            self.changed(window, cx);
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.input();
+        if self.edit_active_text(|edit, buf| {
+            edit.replace_and_mark_text(buf, range_utf16, new_text, new_selected_range);
+            true
+        }) {
+            window.invalidate_character_coordinates();
+            self.changed(window, cx);
+        }
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let index = self.typing_index()?;
+        if index >= self.model.doc().shapes.len() {
+            return None;
+        }
+        let shape = self.model.oriented(index);
+        let Kind::Text(at, text) = &shape.kind else {
+            return None;
+        };
+        let range = range_from_utf16(text, &range_utf16);
+        let rect = render::text_range_rects(text, range, shape.font_size())
+            .into_iter()
+            .next()?;
+        let a = self.to_view(element_bounds, pt(at.x + rect.x, at.y + rect.y));
+        let b = self.to_view(element_bounds, pt(at.x + rect.right(), at.y + rect.bottom()));
+        Some(Bounds::from_corners(a, b))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point: Point<Pixels>,
+        window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let index = self.typing_index()?;
+        if index >= self.model.doc().shapes.len() {
+            return None;
+        }
+        let shape = self.model.oriented(index);
+        let Kind::Text(at, text) = &shape.kind else {
+            return None;
+        };
+        let (bounds, _) = self.layout(window.viewport_size(), window.scale_factor());
+        let p = self.to_work(bounds, point);
+        let byte_index = render::text_index_at(text, p.x - at.x, p.y - at.y, shape.font_size());
+        Some(offset_to_utf16(text, byte_index))
     }
 }
 
@@ -1038,6 +1463,110 @@ mod tests {
         assert_eq!(canvas::pixel_rgb(&bytes, 2, 1, -1, 0), None);
         assert_eq!(canvas::pixel_rgb(&bytes, 2, 1, 2, 0), None);
         assert_eq!(canvas::pixel_rgb(&bytes, 2, 1, 0, 1), None);
+    }
+
+    #[test]
+    fn utf16_offset_conversion_handles_cjk_and_surrogate_pairs() {
+        let text = "a日😀b";
+        let expected = [(0, 0), (1, 1), (4, 2), (8, 4), (9, 5)];
+        for (utf8, utf16) in expected {
+            assert_eq!(offset_to_utf16(text, utf8), utf16);
+            assert_eq!(offset_from_utf16(text, utf16), utf8);
+        }
+        // Mid-surrogate offset inside 😀 snaps to the char start rather than panicking.
+        assert_eq!(offset_from_utf16(text, 3), 4);
+        assert_eq!(offset_from_utf16(text, 99), text.len());
+    }
+
+    #[test]
+    fn text_edit_japanese_ime_composition_and_clause_conversion() {
+        let mut text = String::new();
+        let mut edit = TextEdit::at_end(0, &text);
+
+        edit.replace_and_mark_text(&mut text, None, "にほんご", None);
+        assert_eq!(text, "にほんご");
+        assert_eq!(edit.marked, Some(0..12));
+        assert_eq!(edit.selected, 12..12);
+
+        // Active conversion clause selects the first 3 UTF-16 code units ("日本語").
+        edit.replace_and_mark_text(&mut text, None, "日本語テスト", Some(0..3));
+        assert_eq!(text, "日本語テスト");
+        assert_eq!(edit.marked, Some(0..18));
+        assert_eq!(edit.selected, 0..9);
+        assert_eq!(edit.marked_utf16(&text), Some(0..6));
+        assert_eq!(edit.selected_utf16(&text), 0..3);
+
+        // Partial clause commit followed immediately by remaining preedit.
+        edit.replace_text(&mut text, None, "日本語");
+        assert_eq!(text, "日本語");
+        assert_eq!(edit.marked, None);
+        assert_eq!(edit.selected, 9..9);
+
+        edit.replace_and_mark_text(&mut text, None, "てすと", None);
+        assert_eq!(text, "日本語てすと");
+        assert_eq!(edit.marked, Some(9..18));
+
+        edit.replace_text(&mut text, None, "テスト");
+        assert_eq!(text, "日本語テスト");
+        assert_eq!(edit.marked, None);
+        assert_eq!(edit.selected, 18..18);
+    }
+
+    #[test]
+    fn text_edit_composition_cancel_and_unmark() {
+        let mut text = String::from("hello ");
+        let mut edit = TextEdit::at_end(0, &text);
+
+        edit.replace_and_mark_text(&mut text, None, "かんじ", None);
+        assert_eq!(text, "hello かんじ");
+        assert_eq!(edit.marked, Some(6..15));
+
+        edit.replace_and_mark_text(&mut text, None, "", None);
+        assert_eq!(text, "hello ");
+        assert_eq!(edit.marked, None);
+        assert_eq!(edit.selected, 6..6);
+
+        edit.replace_and_mark_text(&mut text, None, "日本語テスト", Some(0..3));
+        assert_eq!(edit.selected, 6..15);
+        assert!(edit.unmark());
+        assert_eq!(text, "hello 日本語テスト");
+        assert_eq!(edit.marked, None);
+        assert_eq!(edit.selected, text.len()..text.len());
+
+        // Subsequent typing appends after the committed composition instead of replacing the clause.
+        edit.replace_text(&mut text, None, "!");
+        assert_eq!(text, "hello 日本語テスト!");
+    }
+
+    #[test]
+    fn text_edit_caret_movement_and_deletion_with_multibyte_text() {
+        let mut text = String::from("あ😀\nい");
+        let mut edit = TextEdit::at_end(0, &text);
+
+        assert!(edit.move_line_start(&text));
+        assert_eq!(edit.selected, 8..8);
+        assert!(edit.move_left(&text));
+        assert_eq!(edit.selected, 7..7);
+        assert!(edit.move_left(&text));
+        assert_eq!(edit.selected, 3..3);
+
+        // Insert kanji between あ and 😀.
+        edit.replace_text(&mut text, None, "漢");
+        assert_eq!(text, "あ漢😀\nい");
+        assert_eq!(edit.selected, 6..6);
+
+        // Delete forward removes 😀 cleanly.
+        assert!(edit.delete_forward(&mut text));
+        assert_eq!(text, "あ漢\nい");
+
+        // Backspace removes 漢 cleanly.
+        assert!(edit.backspace(&mut text));
+        assert_eq!(text, "あ\nい");
+        assert_eq!(edit.selected, 3..3);
+
+        assert!(edit.move_right(&text));
+        assert!(edit.move_line_end(&text));
+        assert_eq!(edit.selected, text.len()..text.len());
     }
 }
 

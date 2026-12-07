@@ -1054,6 +1054,11 @@ impl PlatformWindow for WaylandWindow {
         state.client.update_ime_position(bounds);
     }
 
+    fn reset_ime(&self) {
+        let client = self.borrow().client.clone();
+        client.reset_ime();
+    }
+
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.borrow().renderer.gpu_specs().into()
     }

@@ -104,6 +104,7 @@ impl EditorView {
                 cx.stop_propagation();
                 let was_focused = this.hex_focus.is_focused(window);
                 if !was_focused {
+                    this.commit_composition(window);
                     this.hex_input = crate::chrome::format_hex(render::rgb(this.current_color()));
                     this.hex_select_all = true;
                     this.hex_focus.focus(window);

@@ -293,6 +293,20 @@ impl X11ClientStatePtr {
         state.ximc = Some(ximc);
         state.xim_handler = Some(xim_handler);
     }
+
+    pub fn reset_ime(&self) {
+        let Some(client) = self.get_client() else {
+            return;
+        };
+        {
+            let mut state = client.0.borrow_mut();
+            state.pre_edit_text = None;
+            if let Some(compose_state) = state.compose_state.as_mut() {
+                compose_state.reset();
+            }
+        }
+        client.reset_ime();
+    }
 }
 
 #[derive(Clone)]

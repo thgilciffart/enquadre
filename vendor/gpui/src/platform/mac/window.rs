@@ -1498,6 +1498,20 @@ impl PlatformWindow for MacWindow {
             .detach()
     }
 
+    fn reset_ime(&self) {
+        let mut lock = self.0.lock();
+        let saved = lock.input_handler.take();
+        let view: id = lock.native_view.as_ptr();
+        drop(lock);
+        unsafe {
+            let input_context: id = msg_send![view, inputContext];
+            if !input_context.is_null() {
+                let _: () = msg_send![input_context, discardMarkedText];
+            }
+        }
+        self.0.lock().input_handler = saved;
+    }
+
     fn titlebar_double_click(&self) {
         let this = self.0.lock();
         let window = this.native_window;

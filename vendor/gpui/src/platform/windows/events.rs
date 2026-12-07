@@ -101,6 +101,7 @@ impl WindowsWindowInner {
             WM_DEADCHAR => self.handle_dead_char_msg(wparam),
             WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
+            WM_IME_ENDCOMPOSITION => self.handle_ime_end_composition(),
             WM_SETCURSOR => self.handle_set_cursor(handle, lparam),
             WM_SETTINGCHANGE => self.handle_system_settings_changed(handle, wparam, lparam),
             WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
@@ -377,6 +378,16 @@ impl WindowsWindowInner {
     // It's a known bug that you can't trigger `ctrl-shift-0`. See:
     // https://superuser.com/questions/1455762/ctrl-shift-number-key-combination-has-stopped-working-for-a-few-numbers
     fn handle_keydown_msg(&self, handle: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        let raw_vkey = VIRTUAL_KEY(wparam.loword());
+        let has_input_handler = self.state.borrow().input_handler.is_some();
+        // When a text input handler is active and the OS IME claims a keystroke via
+        // VK_PROCESSKEY (Japanese romaji/kana input, Zenkaku/Hankaku, Henkan, Muhenkan, etc.),
+        // pass it straight to TranslateMessage so the IME receives it intact.
+        if has_input_handler && raw_vkey == VK_PROCESSKEY {
+            translate_message(handle, wparam, lparam);
+            return Some(0);
+        }
+
         let mut lock = self.state.borrow_mut();
         let Some(input) = handle_key_event(
             handle,
@@ -391,6 +402,25 @@ impl WindowsWindowInner {
                 })
             },
         ) else {
+            drop(lock);
+            // Forward unmapped non-modifier keys (such as Japanese IME toggle keys) to
+            // TranslateMessage so the IME still sees them. VK_PACKET already translated above.
+            if has_input_handler
+                && !matches!(
+                    raw_vkey,
+                    VK_SHIFT
+                        | VK_CONTROL
+                        | VK_MENU
+                        | VK_LMENU
+                        | VK_RMENU
+                        | VK_LWIN
+                        | VK_RWIN
+                        | VK_CAPITAL
+                        | VK_PACKET
+                )
+            {
+                translate_message(handle, wparam, lparam);
+            }
             return Some(1);
         };
         drop(lock);
@@ -632,47 +662,49 @@ impl WindowsWindowInner {
             let caret_range = input_handler.selected_text_range(false)?;
             let caret_position = input_handler.bounds_for_range(caret_range.range)?;
             Some(POINT {
-                // logical to physical
+                // logical to physical, bottom of the line so the candidate popup sits below the text
                 x: (caret_position.origin.x.0 * scale_factor) as i32,
-                y: (caret_position.origin.y.0 * scale_factor) as i32
-                    + ((caret_position.size.height.0 * scale_factor) as i32 / 2),
+                y: ((caret_position.origin.y.0 + caret_position.size.height.0) * scale_factor)
+                    as i32,
             })
         })
     }
 
-    fn handle_ime_position(&self, handle: HWND) -> Option<isize> {
+    pub(crate) fn set_ime_position(&self, handle: HWND, caret_position: POINT) {
         unsafe {
             let ctx = ImmGetContext(handle);
-
-            let Some(caret_position) = self.retrieve_caret_position() else {
-                return Some(0);
-            };
-            {
-                let config = COMPOSITIONFORM {
-                    dwStyle: CFS_POINT,
-                    ptCurrentPos: caret_position,
-                    ..Default::default()
-                };
-                ImmSetCompositionWindow(ctx, &config as _).ok().log_err();
+            if ctx.is_invalid() {
+                return;
             }
-            {
-                let config = CANDIDATEFORM {
-                    dwStyle: CFS_CANDIDATEPOS,
-                    ptCurrentPos: caret_position,
-                    ..Default::default()
-                };
-                ImmSetCandidateWindow(ctx, &config as _).ok().log_err();
-            }
+            set_ime_position_with_ctx(ctx, caret_position);
             ImmReleaseContext(handle, ctx).ok().log_err();
-            Some(0)
         }
+    }
+
+    fn handle_ime_position(&self, handle: HWND) -> Option<isize> {
+        if let Some(caret_position) = self.retrieve_caret_position() {
+            self.set_ime_position(handle, caret_position);
+        }
+        Some(0)
     }
 
     fn handle_ime_composition(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
         let ctx = unsafe { ImmGetContext(handle) };
+        if ctx.is_invalid() {
+            return None;
+        }
         let result = self.handle_ime_composition_inner(ctx, lparam);
         unsafe { ImmReleaseContext(handle, ctx).ok().log_err() };
         result
+    }
+
+    fn handle_ime_end_composition(&self) -> Option<isize> {
+        self.with_input_handler(|input_handler| {
+            if let Some(marked) = input_handler.marked_text_range() {
+                input_handler.replace_text_in_range(Some(marked), "");
+            }
+        });
+        None
     }
 
     fn handle_ime_composition_inner(&self, ctx: HIMC, lparam: LPARAM) -> Option<isize> {
@@ -685,22 +717,35 @@ impl WindowsWindowInner {
             })?;
             Some(0)
         } else {
-            if lparam & GCS_COMPSTR.0 > 0 {
-                let comp_string = parse_ime_composition_string(ctx, GCS_COMPSTR)?;
-                let caret_pos =
-                    (!comp_string.is_empty() && lparam & GCS_CURSORPOS.0 > 0).then(|| {
-                        let pos = retrieve_composition_cursor_position(ctx);
-                        pos..pos
-                    });
-                self.with_input_handler(|input_handler| {
-                    input_handler.replace_and_mark_text_in_range(None, &comp_string, caret_pos);
-                })?;
-            }
+            let mut handled = false;
+            // Process GCS_RESULTSTR before GCS_COMPSTR: clause-by-clause Japanese conversion
+            // sends both in one message to commit the first clause while continuing to compose
+            // the remaining text.
             if lparam & GCS_RESULTSTR.0 > 0 {
                 let comp_result = parse_ime_composition_string(ctx, GCS_RESULTSTR)?;
+                let text = String::from_utf16_lossy(&comp_result);
                 self.with_input_handler(|input_handler| {
-                    input_handler.replace_text_in_range(None, &comp_result);
+                    input_handler.replace_text_in_range(None, &text);
                 })?;
+                handled = true;
+            }
+            if (lparam & (GCS_COMPSTR.0 | GCS_COMPATTR.0)) > 0 {
+                let comp_string = parse_ime_composition_string(ctx, GCS_COMPSTR)?;
+                if !(handled && comp_string.is_empty()) {
+                    let selection = (!comp_string.is_empty())
+                        .then(|| ime_composition_selection(ctx, comp_string.len(), lparam))
+                        .flatten();
+                    let text = String::from_utf16_lossy(&comp_string);
+                    self.with_input_handler(|input_handler| {
+                        input_handler.replace_and_mark_text_in_range(None, &text, selection);
+                    })?;
+                    if let Some(caret_position) = self.retrieve_caret_position() {
+                        set_ime_position_with_ctx(ctx, caret_position);
+                    }
+                }
+                handled = true;
+            }
+            if handled {
                 return Some(0);
             }
 
@@ -1459,7 +1504,24 @@ fn parse_normal_key(
     })
 }
 
-fn parse_ime_composition_string(ctx: HIMC, comp_type: IME_COMPOSITION_STRING) -> Option<String> {
+fn set_ime_position_with_ctx(ctx: HIMC, caret_position: POINT) {
+    unsafe {
+        let config = COMPOSITIONFORM {
+            dwStyle: CFS_POINT,
+            ptCurrentPos: caret_position,
+            ..Default::default()
+        };
+        ImmSetCompositionWindow(ctx, &config as _).ok().log_err();
+        let config = CANDIDATEFORM {
+            dwStyle: CFS_CANDIDATEPOS,
+            ptCurrentPos: caret_position,
+            ..Default::default()
+        };
+        ImmSetCandidateWindow(ctx, &config as _).ok().log_err();
+    }
+}
+
+fn parse_ime_composition_string(ctx: HIMC, comp_type: IME_COMPOSITION_STRING) -> Option<Vec<u16>> {
     unsafe {
         let string_len = ImmGetCompositionStringW(ctx, comp_type, None, 0);
         if string_len >= 0 {
@@ -1474,7 +1536,7 @@ fn parse_ime_composition_string(ctx: HIMC, comp_type: IME_COMPOSITION_STRING) ->
                 buffer.as_mut_ptr().cast::<u16>(),
                 string_len as usize / 2,
             );
-            Some(String::from_utf16_lossy(wstring))
+            Some(wstring.to_vec())
         } else {
             None
         }
@@ -1483,7 +1545,66 @@ fn parse_ime_composition_string(ctx: HIMC, comp_type: IME_COMPOSITION_STRING) ->
 
 #[inline]
 fn retrieve_composition_cursor_position(ctx: HIMC) -> usize {
-    unsafe { ImmGetCompositionStringW(ctx, GCS_CURSORPOS, None, 0) as usize }
+    let pos = unsafe { ImmGetCompositionStringW(ctx, GCS_CURSORPOS, None, 0) };
+    pos.max(0) as usize
+}
+
+fn ime_composition_selection(
+    ctx: HIMC,
+    comp_len: usize,
+    lparam: u32,
+) -> Option<std::ops::Range<usize>> {
+    let attrs = retrieve_composition_attrs(ctx);
+    let clamped_len = attrs.len().min(comp_len);
+    // Highlight and anchor the candidate popup to the active Japanese conversion clause.
+    let is_target = |b: u8| {
+        b == ATTR_TARGET_CONVERTED as u8 || b == ATTR_TARGET_NOTCONVERTED as u8
+    };
+    if let Some(start) = attrs[..clamped_len].iter().position(|&b| is_target(b)) {
+        let len = attrs[start..clamped_len]
+            .iter()
+            .take_while(|&&b| is_target(b))
+            .count();
+        if len > 0 {
+            return Some(start..(start + len));
+        }
+    }
+    if lparam & GCS_CURSORPOS.0 > 0 {
+        let cursor_pos = retrieve_composition_cursor_position(ctx).min(comp_len);
+        let at_cursor_is_input =
+            cursor_pos < attrs.len() && attrs[cursor_pos] == (ATTR_INPUT as u8);
+        let before_cursor_is_input = cursor_pos > 0
+            && (cursor_pos - 1) < attrs.len()
+            && attrs[cursor_pos - 1] == (ATTR_INPUT as u8);
+        let pos = if at_cursor_is_input || before_cursor_is_input {
+            cursor_pos
+        } else {
+            comp_len
+        };
+        return Some(pos..pos);
+    }
+    None
+}
+
+fn retrieve_composition_attrs(ctx: HIMC) -> Vec<u8> {
+    let attrs_size = unsafe { ImmGetCompositionStringW(ctx, GCS_COMPATTR, None, 0) };
+    if attrs_size <= 0 {
+        return Vec::new();
+    }
+    let mut attrs = vec![0u8; attrs_size as usize];
+    let result = unsafe {
+        ImmGetCompositionStringW(
+            ctx,
+            GCS_COMPATTR,
+            Some(attrs.as_mut_ptr() as *mut _),
+            attrs_size as u32,
+        )
+    };
+    if result <= 0 {
+        return Vec::new();
+    }
+    attrs.truncate(result as usize);
+    attrs
 }
 
 #[inline]

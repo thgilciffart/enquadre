@@ -323,6 +323,25 @@ impl WaylandClientStatePtr {
         }
     }
 
+    pub fn reset_ime(&self) {
+        let client = self.get_client();
+        let mut state = client.borrow_mut();
+        state.ime_pre_edit = None;
+        state.pre_edit_text = None;
+        if let Some(compose_state) = state.compose_state.as_mut() {
+            compose_state.reset();
+        }
+        let had_text_input = state.text_input.is_some();
+        let focused = state.keyboard_focused_window.is_some();
+        drop(state);
+        if had_text_input {
+            self.disable_ime();
+            if focused {
+                self.enable_ime();
+            }
+        }
+    }
+
     pub fn update_ime_position(&self, bounds: Bounds<Pixels>) {
         let client = self.get_client();
         let mut state = client.borrow_mut();

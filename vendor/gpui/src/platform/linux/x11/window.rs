@@ -1622,6 +1622,11 @@ impl PlatformWindow for X11Window {
         client.update_ime_position(bounds);
     }
 
+    fn reset_ime(&self) {
+        let client = self.0.state.borrow().client.clone();
+        client.reset_ime();
+    }
+
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.0.state.borrow().renderer.gpu_specs().into()
     }

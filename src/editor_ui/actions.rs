@@ -74,7 +74,7 @@ impl EditorView {
                     self.copied = None;
                 }
                 self.format_menu = false;
-                self.finish_text();
+                self.finish_text(window);
                 let render_span = crate::debug::span("editor.export_render");
                 let image = self.model.render(false);
                 render_span.finish_with(|| {
@@ -108,7 +108,7 @@ impl EditorView {
             }
             Action::CopyText => {
                 if self.ocr_status.is_some() { return; }
-                self.finish_text();
+                self.finish_text(window);
                 let Some(package) = crate::paddle::package() else {
                     return self.apply(Action::ReadText(OcrEngine::System), window, cx);
                 };
@@ -165,14 +165,24 @@ impl EditorView {
                     });
                 }).detach();
             }
-            Action::FormatMenu => self.format_menu = !self.format_menu,
+            Action::FormatMenu => {
+                if !self.format_menu {
+                    self.commit_composition(window);
+                }
+                self.format_menu = !self.format_menu;
+            }
             Action::SetFormat(format) => {
                 self.format = format;
                 self.format_menu = false;
                 // The menu item disappears with the menu; keep shortcuts working.
                 self.focus.focus(window);
             }
-            Action::Shortcuts => self.shortcuts = !self.shortcuts,
+            Action::Shortcuts => {
+                if !self.shortcuts {
+                    self.commit_composition(window);
+                }
+                self.shortcuts = !self.shortcuts;
+            }
             Action::Repository => cx.open_url(REPOSITORY_URL),
             Action::StarGitHub => {
                 cx.open_url(REPOSITORY_URL);
@@ -187,10 +197,12 @@ impl EditorView {
             Action::Undo | Action::Redo => {
                 self.drag = Drag::None;
                 if matches!(action, Action::Undo) {
-                    self.finish_text();
+                    self.finish_text(window);
                     self.model.undo();
                 } else {
-                    self.typing = None;
+                    if self.typing.take().is_some() {
+                        window.reset_ime();
+                    }
                     self.model.redo();
                 }
                 self.selected = None;
@@ -206,7 +218,7 @@ impl EditorView {
             }
             Action::Actual => self.zoom = Some(1. / window.scale_factor()),
             Action::Rotate | Action::Flip | Action::Reset => {
-                self.finish_text();
+                self.finish_text(window);
                 let oriented = self.model.orient().size();
                 let doc = self.model.edit();
                 match action {
@@ -230,6 +242,7 @@ impl EditorView {
                     self.hex_select_all = false;
                     self.focus.focus(window);
                 } else {
+                    self.commit_composition(window);
                     let color = self.current_color();
                     self.picker = Some(rgb_to_hsv(color));
                     self.hex_input = crate::chrome::format_hex(render::rgb(color));
@@ -238,9 +251,11 @@ impl EditorView {
             }
             Action::CopyColor(color) => {
                 self.copy_hex(color, cx);
+                self.refocus_typing(window);
                 return;
             }
             Action::SampleColor => {
+                self.commit_composition(window);
                 self.picker = None;
                 self.hex_select_all = false;
                 self.sampling_return = Some(self.tool);
@@ -278,6 +293,7 @@ impl EditorView {
                 self.model.commit();
             }
             Action::Forward | Action::Backward => {
+                self.finish_text(window);
                 if let Some(index) = self.selected {
                     let len = self.model.doc().shapes.len();
                     let target = if matches!(action, Action::Forward) {
@@ -291,7 +307,7 @@ impl EditorView {
                 }
             }
             Action::Duplicate => {
-                self.finish_text();
+                self.finish_text(window);
                 if let Some(index) = self.selected {
                     let offset = pt(10., 10.);
                     let copy = self.model.oriented(index).map(|p| p + offset);
@@ -303,7 +319,9 @@ impl EditorView {
             }
             Action::Delete => {
                 if let Some(index) = self.selected.take() {
-                    self.typing = None;
+                    if self.typing.take().is_some() {
+                        window.reset_ime();
+                    }
                     self.drag = Drag::None;
                     self.model.edit().shapes.remove(index);
                     self.model.commit();
@@ -323,8 +341,22 @@ impl EditorView {
                 }
             }
         }
+        self.refocus_typing(window);
         self.store_prefs();
         self.changed(window, cx);
+    }
+
+    fn refocus_typing(&self, window: &mut Window) {
+        if self.typing.is_some()
+            && !self.format_menu
+            && !self.shortcuts
+            && self.ocr_prompt.is_none()
+            && self.sampling_return.is_none()
+            && !self.hex_focus.is_focused(window)
+        {
+            self.focus.focus(window);
+            window.invalidate_character_coordinates();
+        }
     }
 
     pub(super) fn current_color(&self) -> u32 {
@@ -372,32 +404,91 @@ impl EditorView {
             cx.stop_propagation();
             return;
         }
-        if let Some(index) = self.typing {
-            let mut text_change = |f: &mut dyn FnMut(&mut String)| {
-                if let Kind::Text(_, text) = &mut self.model.edit().shapes[index].kind {
-                    f(text);
-                }
-            };
-            match key {
-                "escape" => self.finish_text(),
-                "enter" if ctrl => self.finish_text(),
-                "enter" => text_change(&mut |t| t.push('\n')),
-                // GPUI on Windows names Space but gives it no key_char.
-                "space" if !ctrl && !stroke.modifiers.alt => text_change(&mut |t| t.push(' ')),
-                "backspace" => text_change(&mut |t| {
-                    t.pop();
-                }),
-                _ if !ctrl && !stroke.modifiers.alt => match &stroke.key_char {
-                    Some(typed) => {
-                        let typed = typed.clone();
-                        text_change(&mut |t| t.push_str(&typed));
-                    }
-                    None => return,
-                },
-                _ => return,
+        if let Some(edit) = &self.typing {
+            // While an IME composition is active, let the platform input method own every key
+            // (Space converts candidates, Enter commits, Backspace edits preedit, Escape cancels).
+            if edit.marked.is_some() {
+                return;
             }
+            let changed = match key {
+                "escape" => {
+                    self.finish_text(window);
+                    true
+                }
+                "enter" if ctrl => {
+                    self.finish_text(window);
+                    true
+                }
+                "enter" if !stroke.modifiers.alt => self.edit_active_text(|edit, text| {
+                    edit.replace_text(text, None, "\n");
+                    true
+                }),
+                "backspace" if !ctrl && !stroke.modifiers.alt => {
+                    self.edit_active_text(TextEdit::backspace)
+                }
+                "delete" if !ctrl && !stroke.modifiers.alt => {
+                    self.edit_active_text(TextEdit::delete_forward)
+                }
+                "left" if !ctrl && !stroke.modifiers.alt => {
+                    if self.move_active_caret(TextEdit::move_left) {
+                        window.invalidate_character_coordinates();
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "right" if !ctrl && !stroke.modifiers.alt => {
+                    if self.move_active_caret(TextEdit::move_right) {
+                        window.invalidate_character_coordinates();
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "home" if !ctrl && !stroke.modifiers.alt => {
+                    if self.move_active_caret(TextEdit::move_line_start) {
+                        window.invalidate_character_coordinates();
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "end" if !ctrl && !stroke.modifiers.alt => {
+                    if self.move_active_caret(TextEdit::move_line_end) {
+                        window.invalidate_character_coordinates();
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "v" if ctrl && !stroke.modifiers.alt => {
+                    if let Some(pasted) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        let normalized = pasted.replace("\r\n", "\n").replace('\r', "\n");
+                        if !normalized.is_empty() {
+                            self.edit_active_text(|edit, text| {
+                                edit.replace_text(text, None, &normalized);
+                                true
+                            });
+                            cx.stop_propagation();
+                            window.invalidate_character_coordinates();
+                            return self.changed(window, cx);
+                        }
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                // Let printable keys, Space, and IME toggle shortcuts propagate so GPUI routes
+                // them through the platform text input / IME pipeline to EntityInputHandler.
+                _ => return,
+            };
             cx.stop_propagation();
-            return self.changed(window, cx);
+            if changed {
+                if self.typing.is_some() {
+                    window.invalidate_character_coordinates();
+                }
+                self.changed(window, cx);
+            }
+            return;
         }
 
         if key == "escape" {
@@ -485,6 +576,7 @@ impl EditorView {
         };
         if let Some(action) = action {
             self.apply(action, window, cx);
+            cx.stop_propagation();
         }
     }
 

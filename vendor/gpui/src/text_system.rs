@@ -305,6 +305,44 @@ impl TextSystem {
         }
     }
 
+    /// Shape a single line of text using one base font, falling back to OS system fonts for
+    /// missing glyphs (such as CJK or non-Latin scripts).
+    pub fn layout_line(&self, text: &str, font_size: Pixels, font_id: FontId) -> LineLayout {
+        self.platform_text_system.layout_line(
+            text,
+            font_size,
+            &[FontRun {
+                len: text.len(),
+                font_id,
+            }],
+        )
+    }
+
+    /// Rasterize a single glyph at 1x scale, returning its pixel bounds relative to the baseline
+    /// origin, bitmap dimensions, and pixel bytes (1 byte/pixel alpha, or 4 bytes/pixel BGRA when
+    /// `is_emoji` is true).
+    pub fn rasterize_glyph_bitmap(
+        &self,
+        font_id: FontId,
+        glyph_id: GlyphId,
+        font_size: Pixels,
+        is_emoji: bool,
+    ) -> Result<(Bounds<DevicePixels>, Size<DevicePixels>, Vec<u8>)> {
+        let params = RenderGlyphParams {
+            font_id,
+            glyph_id,
+            font_size,
+            subpixel_variant: Point::default(),
+            scale_factor: 1.0,
+            is_emoji,
+        };
+        let raster_bounds = self.raster_bounds(&params)?;
+        let (size, bytes) = self
+            .platform_text_system
+            .rasterize_glyph(&params, raster_bounds)?;
+        Ok((raster_bounds, size, bytes))
+    }
+
     /// Get the rasterized size and location of a specific, rendered glyph.
     pub(crate) fn raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
         let raster_bounds = self.raster_bounds.upgradable_read();

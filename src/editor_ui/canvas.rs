@@ -149,9 +149,9 @@ impl EditorView {
             }
             Tool::Frame => {}
             _ => {
-                let typing = self.typing;
+                let typing = self.typing_index();
                 if typing.is_some() && typing != self.model.hit(p, tolerance) {
-                    self.finish_text();
+                    self.finish_text(window);
                 }
                 // A selected shape's handles win over drawing.
                 if let Some(index) = self.selected {
@@ -172,18 +172,30 @@ impl EditorView {
                     (Tool::Select, Some(i)) => {
                         self.selected = Some(i);
                         if event.click_count == 2 && is_text(i) {
-                            self.typing = Some(i);
-                            self.model.edit();
-                        } else if self.typing != Some(i) {
+                            self.begin_typing(i, window);
+                        } else if self.typing_index() != Some(i) {
                             self.drag = Drag::Move(i, p);
                         }
                     }
                     (Tool::Select, None) => self.selected = None,
                     (Tool::Text, Some(i)) if is_text(i) => {
                         self.selected = Some(i);
-                        if self.typing != Some(i) {
-                            self.typing = Some(i);
-                            self.model.edit();
+                        if self.typing_index() != Some(i) {
+                            self.begin_typing(i, window);
+                        } else {
+                            self.commit_composition(window);
+                            let shape = self.model.oriented(i);
+                            if let Kind::Text(at, text) = &shape.kind {
+                                let caret = render::text_index_at(
+                                    text,
+                                    p.x - at.x,
+                                    p.y - at.y,
+                                    shape.font_size(),
+                                );
+                                if let Some(edit) = &mut self.typing {
+                                    edit.selected = caret..caret;
+                                }
+                            }
                         }
                     }
                     (Tool::Text, _) => {
@@ -194,7 +206,7 @@ impl EditorView {
                         let shapes = &mut self.model.edit().shapes;
                         shapes.push(shape);
                         let index = shapes.len() - 1;
-                        self.typing = Some(index);
+                        self.typing = Some(TextEdit::at_end(index, ""));
                         self.selected = Some(index);
                     }
                     _ => {
@@ -206,6 +218,9 @@ impl EditorView {
                     }
                 }
             }
+        }
+        if self.typing.is_some() {
+            window.invalidate_character_coordinates();
         }
         self.changed(window, cx);
     }
@@ -289,7 +304,12 @@ impl EditorView {
                 self.model.commit();
             }
             Drag::Slider(_) => {
-                self.model.commit();
+                if self.typing.is_none() {
+                    self.model.commit();
+                } else {
+                    self.focus.focus(window);
+                    window.invalidate_character_coordinates();
+                }
                 self.store_prefs();
             }
             Drag::Sample => {
@@ -488,15 +508,61 @@ impl EditorView {
                     .rounded(px(3.))
                     .into_any_element(),
             );
-            if self.typing != Some(index) {
+            let typing_edit = self.typing.as_ref().filter(|edit| edit.index == index);
+            if typing_edit.is_none() {
                 for c in shape.handles() {
                     out.push(handle(self.to_view(bounds, c)));
                 }
             }
-            if self.typing == Some(index)
+            if let Some(edit) = typing_edit
                 && let Kind::Text(at, text) = &shape.kind
             {
-                let (cx_, cy) = render::text_caret(text, shape.font_size());
+                let text_color = u32::from_be_bytes([0, shape.color[0], shape.color[1], shape.color[2]]);
+                if let Some(marked) = &edit.marked {
+                    for seg in render::text_range_rects(text, marked.clone(), shape.font_size()) {
+                        let a = self.to_view(bounds, pt(at.x + seg.x, at.y + seg.y));
+                        let b = self.to_view(bounds, pt(at.x + seg.right(), at.y + seg.bottom()));
+                        let underline_y = b.y - px(2. * k.max(0.5)).min(px(3.));
+                        out.push(
+                            div()
+                                .absolute()
+                                .left(a.x)
+                                .top(underline_y)
+                                .w((b.x - a.x).max(px(1.)))
+                                .h(px(1.5))
+                                .bg(rgb(text_color))
+                                .opacity(0.65)
+                                .into_any_element(),
+                        );
+                    }
+                    // Highlight the active IME conversion clause when the OS selects a sub-range.
+                    if edit.selected.start < edit.selected.end {
+                        let clause_start = edit.selected.start.max(marked.start);
+                        let clause_end = edit.selected.end.min(marked.end);
+                        if clause_start < clause_end {
+                            for seg in render::text_range_rects(
+                                text,
+                                clause_start..clause_end,
+                                shape.font_size(),
+                            ) {
+                                let a = self.to_view(bounds, pt(at.x + seg.x, at.y + seg.y));
+                                let b = self.to_view(bounds, pt(at.x + seg.right(), at.y + seg.bottom()));
+                                let underline_y = b.y - px(2.5 * k.max(0.5)).min(px(3.5));
+                                out.push(
+                                    div()
+                                        .absolute()
+                                        .left(a.x)
+                                        .top(underline_y)
+                                        .w((b.x - a.x).max(px(1.)))
+                                        .h(px(2.5))
+                                        .bg(rgb(text_color))
+                                        .into_any_element(),
+                                );
+                            }
+                        }
+                    }
+                }
+                let (cx_, cy) = render::text_offset(text, edit.selected.end, shape.font_size());
                 let top = self.to_view(bounds, pt(at.x + cx_, at.y + cy));
                 out.push(
                     div()
@@ -504,7 +570,7 @@ impl EditorView {
                         .left(top.x + px(1.))
                         .top(top.y)
                         .w(px(2.))
-                        .h(px(shape.font_size() * 1.25 * k))
+                        .h(px(shape.font_size() * render::LINE_HEIGHT * k))
                         .bg(rgb(ACCENT))
                         .into_any_element(),
                 );

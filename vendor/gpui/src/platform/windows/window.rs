@@ -21,7 +21,13 @@ use windows::{
         Foundation::*,
         Graphics::Gdi::*,
         System::{Com::*, LibraryLoader::*, Ole::*, SystemServices::*},
-        UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+        UI::{
+            Controls::*,
+            HiDpi::*,
+            Input::{Ime::*, KeyboardAndMouse::*},
+            Shell::*,
+            WindowsAndMessaging::*,
+        },
     },
     core::*,
 };
@@ -42,6 +48,7 @@ pub struct WindowsWindowState {
 
     pub callbacks: Callbacks,
     pub input_handler: Option<PlatformInputHandler>,
+    pub ime_enabled: bool,
     pub pending_surrogate: Option<u16>,
     pub last_reported_modifiers: Option<Modifiers>,
     pub last_reported_capslock: Option<Capslock>,
@@ -109,6 +116,7 @@ impl WindowsWindowState {
             .context("Creating DirectX renderer")?;
         let callbacks = Callbacks::default();
         let input_handler = None;
+        let ime_enabled = true;
         let pending_surrogate = None;
         let last_reported_modifiers = None;
         let last_reported_capslock = None;
@@ -130,6 +138,7 @@ impl WindowsWindowState {
             min_size,
             callbacks,
             input_handler,
+            ime_enabled,
             pending_surrogate,
             last_reported_modifiers,
             last_reported_capslock,
@@ -857,8 +866,61 @@ impl PlatformWindow for WindowsWindow {
         self.0.state.borrow().renderer.gpu_specs().log_err()
     }
 
-    fn update_ime_position(&self, _bounds: Bounds<Pixels>) {
-        // There is no such thing on Windows.
+    fn completed_frame(&self) {
+        let mut state = self.0.state.borrow_mut();
+        let want = state.input_handler.is_some();
+        if want == state.ime_enabled {
+            return;
+        }
+        state.ime_enabled = want;
+        let hwnd = self.0.hwnd;
+        drop(state);
+        unsafe {
+            if want {
+                ImmAssociateContextEx(hwnd, HIMC::default(), IACE_DEFAULT)
+                    .ok()
+                    .log_err();
+            } else {
+                if GetFocus() == hwnd {
+                    let ctx = ImmGetContext(hwnd);
+                    if !ctx.is_invalid() {
+                        ImmNotifyIME(ctx, NI_COMPOSITIONSTR, CPS_CANCEL, 0)
+                            .ok()
+                            .log_err();
+                        ImmReleaseContext(hwnd, ctx).ok().log_err();
+                    }
+                }
+                ImmAssociateContextEx(hwnd, HIMC::default(), 0)
+                    .ok()
+                    .log_err();
+            }
+        }
+    }
+
+    fn update_ime_position(&self, bounds: Bounds<Pixels>) {
+        let scale_factor = self.0.state.borrow().scale_factor;
+        let caret_position = POINT {
+            x: (bounds.origin.x.0 * scale_factor) as i32,
+            y: ((bounds.origin.y.0 + bounds.size.height.0) * scale_factor) as i32,
+        };
+        self.0.set_ime_position(self.0.hwnd, caret_position);
+    }
+
+    fn reset_ime(&self) {
+        // Temporarily detach the input handler while cancelling native composition so any
+        // synchronous WM_IME_COMPOSITION / WM_IME_ENDCOMPOSITION callback cannot re-enter.
+        let saved = self.0.state.borrow_mut().input_handler.take();
+        let hwnd = self.0.hwnd;
+        unsafe {
+            let ctx = ImmGetContext(hwnd);
+            if !ctx.is_invalid() {
+                ImmNotifyIME(ctx, NI_COMPOSITIONSTR, CPS_CANCEL, 0)
+                    .ok()
+                    .log_err();
+                ImmReleaseContext(hwnd, ctx).ok().log_err();
+            }
+        }
+        self.0.state.borrow_mut().input_handler = saved;
     }
 }
 

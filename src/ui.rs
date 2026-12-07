@@ -88,6 +88,7 @@ pub(crate) fn run(start: impl FnOnce(&mut App) + 'static) {
             cx.text_system()
                 .add_fonts(fonts.join().expect("bundled font loader panicked"))
                 .expect("bundled fonts are valid");
+            crate::render::set_text_system(cx.text_system().clone());
         }
         start(cx);
         // On macOS, GPUI quits through `NSApplication terminate:`, which exits without

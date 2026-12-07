@@ -4144,6 +4144,12 @@ impl Window {
         });
     }
 
+    /// Discards any active native OS IME composition without invoking the input handler,
+    /// so text-session transitions cannot leak preedit state into the next text field.
+    pub fn reset_ime(&self) {
+        self.platform_window.reset_ime();
+    }
+
     /// Present a platform dialog.
     /// The provided message will be presented, along with buttons for each answer.
     /// When a button is clicked, the returned Receiver will receive the index of the clicked button.

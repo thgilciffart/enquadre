@@ -13,14 +13,44 @@ pub use frame::{PRESETS, rgb};
 use crate::edit::{Document, Kind, Layer, Layout, Orient, Pt, Rect, RedactStyle, Shape, pt};
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use image::{Rgba, RgbaImage, imageops};
-use std::{borrow::Cow, cell::RefCell, sync::LazyLock};
+use std::{
+    borrow::Cow,
+    cell::RefCell,
+    ops::Range,
+    sync::{Arc, LazyLock, OnceLock},
+};
 
 static TEXT_FONT: LazyLock<FontRef<'static>> = LazyLock::new(|| {
     FontRef::try_from_slice(crate::fonts::semibold())
         .expect("bundled font parses")
 });
 
-const LINE_HEIGHT: f32 = 1.25;
+/// Shared GPUI text system registered by editor processes so non-Latin glyphs (such as Japanese
+/// kana and kanji) resolve through the OS font fallback without bundling heavy CJK fonts.
+static TEXT_SYSTEM: OnceLock<Arc<gpui::TextSystem>> = OnceLock::new();
+static TEXT_FONT_ID: OnceLock<gpui::FontId> = OnceLock::new();
+
+pub(crate) fn set_text_system(system: Arc<gpui::TextSystem>) {
+    let _ = TEXT_SYSTEM.set(system);
+}
+
+fn fallback_text_system() -> Option<(&'static gpui::TextSystem, gpui::FontId)> {
+    let system = TEXT_SYSTEM.get()?;
+    let font_id = *TEXT_FONT_ID.get_or_init(|| {
+        let mut font = gpui::font(crate::ui::UI_FONT);
+        font.weight = gpui::FontWeight::SEMIBOLD;
+        system.resolve_font(&font)
+    });
+    Some((system.as_ref(), font_id))
+}
+
+/// Whether the bundled Inter SemiBold face contains a glyph for every character in `line`.
+/// Keeping pure-Latin lines on `ab_glyph` avoids querying OS system fonts until needed.
+fn bundled_covers(line: &str) -> bool {
+    line.chars().all(|ch| TEXT_FONT.glyph_id(ch).0 != 0)
+}
+
+pub const LINE_HEIGHT: f32 = 1.25;
 /// Highlight box opacity (the ShareX default, 25%).
 const HIGHLIGHT_ALPHA: f32 = 63. / 255.;
 /// How much Spotlight darkens outside its box (the ShareX default, 30%).
@@ -150,9 +180,39 @@ pub fn draw(image: &mut RgbaImage, shape: &Shape, turns: u8, flip: bool) {
         }
         Kind::Redact(r, style, strength) => redact(image, *r, *style, *strength),
         Kind::Text(at, text) => {
-            let mut mask = Mask::around(image, shape.bounds());
-            text_mask(&mut mask, *at, text, shape.font_size());
+            let font_size = shape.font_size();
+            let bounds = shape.bounds();
+            // Extra mask margin keeps tall CJK/fallback glyphs from clipping at large sizes.
+            let pad = (font_size * 0.25).ceil();
+            let mask_bounds = Rect {
+                x: bounds.x - pad,
+                y: bounds.y - pad,
+                w: bounds.w + 2. * pad,
+                h: bounds.h + 2. * pad,
+            };
+            let mut mask = Mask::around(image, mask_bounds);
+            let color_glyphs = text_mask(&mut mask, *at, text, font_size);
             mask.paint(image, color, 1.);
+            for (x0, y0, w, h, bgra) in color_glyphs {
+                for gy in 0..h {
+                    let py = y0 + gy as i32;
+                    if py < 0 || py >= image.height() as i32 {
+                        continue;
+                    }
+                    for gx in 0..w {
+                        let px = x0 + gx as i32;
+                        if px < 0 || px >= image.width() as i32 {
+                            continue;
+                        }
+                        let off = (gy * w + gx) * 4;
+                        let a = bgra[off + 3];
+                        if a > 0 {
+                            let src = Rgba([bgra[off + 2], bgra[off + 1], bgra[off], a]);
+                            over(image.get_pixel_mut(px as u32, py as u32), src, 1.);
+                        }
+                    }
+                }
+            }
         }
         Kind::Step(at, number) => {
             let radius = shape.step_radius();
@@ -274,18 +334,15 @@ fn in_triangle(p: Pt, [a, b, c]: [Pt; 3]) -> bool {
     !((d1 < 0. || d2 < 0. || d3 < 0.) && (d1 > 0. || d2 > 0. || d3 > 0.))
 }
 
-/// Width and height of a text block at `font_size`.
-pub fn text_size(text: &str, font_size: f32) -> (f32, f32) {
-    let font = TEXT_FONT.as_scaled(PxScale::from(font_size));
-    let width = text
-        .split('\n')
-        .map(|line| line_width(&font, line))
-        .fold(0., f32::max);
-    let lines = text.split('\n').count() as f32;
-    (width, lines * font_size * LINE_HEIGHT)
+fn clamp_char_boundary(text: &str, offset: usize) -> usize {
+    let mut offset = offset.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
 }
 
-fn line_width(font: &ab_glyph::PxScaleFont<&FontRef<'_>>, line: &str) -> f32 {
+fn line_width_ab(font: &ab_glyph::PxScaleFont<&FontRef<'_>>, line: &str) -> f32 {
     let mut width = 0.;
     let mut previous = None;
     for ch in line.chars() {
@@ -299,20 +356,220 @@ fn line_width(font: &ab_glyph::PxScaleFont<&FontRef<'_>>, line: &str) -> f32 {
     width
 }
 
-/// End of the last line, for the text caret.
-pub fn text_caret(text: &str, font_size: f32) -> (f32, f32) {
-    let font = TEXT_FONT.as_scaled(PxScale::from(font_size));
-    let last = text.rsplit('\n').next().unwrap_or("");
-    let line = text.split('\n').count().saturating_sub(1) as f32;
-    (line_width(&font, last), line * font_size * LINE_HEIGHT)
+fn line_x_for_offset_ab(
+    font: &ab_glyph::PxScaleFont<&FontRef<'_>>,
+    line: &str,
+    offset: usize,
+) -> f32 {
+    let mut x = 0.;
+    let mut previous = None;
+    for (idx, ch) in line.char_indices() {
+        let id = font.glyph_id(ch);
+        if let Some(previous) = previous {
+            x += font.kern(previous, id);
+        }
+        if idx >= offset {
+            return x;
+        }
+        x += font.h_advance(id);
+        previous = Some(id);
+    }
+    x
 }
 
-fn text_mask(mask: &mut Mask, at: Pt, text: &str, font_size: f32) {
+fn line_closest_offset_ab(
+    font: &ab_glyph::PxScaleFont<&FontRef<'_>>,
+    line: &str,
+    target_x: f32,
+) -> usize {
+    let mut x = 0.;
+    let mut previous = None;
+    for (idx, ch) in line.char_indices() {
+        let id = font.glyph_id(ch);
+        if let Some(previous) = previous {
+            x += font.kern(previous, id);
+        }
+        let adv = font.h_advance(id);
+        if target_x < x + adv / 2. {
+            return idx;
+        }
+        x += adv;
+        previous = Some(id);
+    }
+    line.len()
+}
+
+fn line_width(font: &ab_glyph::PxScaleFont<&FontRef<'_>>, line: &str, font_size: f32) -> f32 {
+    if !bundled_covers(line)
+        && let Some((system, font_id)) = fallback_text_system()
+    {
+        return f32::from(system.layout_line(line, gpui::px(font_size), font_id).width);
+    }
+    line_width_ab(font, line)
+}
+
+fn line_x_for_offset(
+    font: &ab_glyph::PxScaleFont<&FontRef<'_>>,
+    line: &str,
+    offset: usize,
+    font_size: f32,
+) -> f32 {
+    let offset = clamp_char_boundary(line, offset);
+    if !bundled_covers(line)
+        && let Some((system, font_id)) = fallback_text_system()
+    {
+        let layout = system.layout_line(line, gpui::px(font_size), font_id);
+        return f32::from(layout.x_for_index(offset));
+    }
+    line_x_for_offset_ab(font, line, offset)
+}
+
+fn line_closest_offset(
+    font: &ab_glyph::PxScaleFont<&FontRef<'_>>,
+    line: &str,
+    target_x: f32,
+    font_size: f32,
+) -> usize {
+    if !bundled_covers(line)
+        && let Some((system, font_id)) = fallback_text_system()
+    {
+        let layout = system.layout_line(line, gpui::px(font_size), font_id);
+        return layout.closest_index_for_x(gpui::px(target_x.max(0.)));
+    }
+    line_closest_offset_ab(font, line, target_x)
+}
+
+/// Width and height of a text block at `font_size`.
+pub fn text_size(text: &str, font_size: f32) -> (f32, f32) {
     let font = TEXT_FONT.as_scaled(PxScale::from(font_size));
-    // CSS line boxes center the font's ascent+descent in the line height.
-    let leading = (font_size * LINE_HEIGHT - (font.ascent() - font.descent())) / 2.;
+    let width = text
+        .split('\n')
+        .map(|line| line_width(&font, line, font_size))
+        .fold(0., f32::max);
+    let lines = text.split('\n').count() as f32;
+    (width, lines * font_size * LINE_HEIGHT)
+}
+
+/// `(x, y)` of the top of the line at UTF-8 `byte_offset` inside `text`, relative to the text
+/// shape's origin.
+pub fn text_offset(text: &str, byte_offset: usize, font_size: f32) -> (f32, f32) {
+    let font = TEXT_FONT.as_scaled(PxScale::from(font_size));
+    let target = clamp_char_boundary(text, byte_offset);
+    let mut line_start = 0;
     for (row, line) in text.split('\n').enumerate() {
-        let baseline = at.y + row as f32 * font_size * LINE_HEIGHT + leading + font.ascent();
+        let line_end = line_start + line.len();
+        if target <= line_end {
+            let x = line_x_for_offset(&font, line, target - line_start, font_size);
+            return (x, row as f32 * font_size * LINE_HEIGHT);
+        }
+        line_start = line_end + 1;
+    }
+    (0., 0.)
+}
+
+/// Line-aligned rectangles covering UTF-8 `range` inside `text`, relative to the text shape's
+/// origin. An empty range returns one zero-width rectangle at the caret position.
+pub fn text_range_rects(text: &str, range: Range<usize>, font_size: f32) -> Vec<Rect> {
+    let line_height = font_size * LINE_HEIGHT;
+    let start = clamp_char_boundary(text, range.start);
+    let end = clamp_char_boundary(text, range.end).max(start);
+    if start == end {
+        let (x, y) = text_offset(text, start, font_size);
+        return vec![Rect { x, y, w: 0., h: line_height }];
+    }
+    let font = TEXT_FONT.as_scaled(PxScale::from(font_size));
+    let mut rects = Vec::new();
+    let mut line_start = 0;
+    for (row, line) in text.split('\n').enumerate() {
+        let line_end = line_start + line.len();
+        if end > line_start && start <= line_end {
+            let seg_start = start.saturating_sub(line_start);
+            let seg_end = end.min(line_end) - line_start;
+            if seg_end > seg_start {
+                let x0 = line_x_for_offset(&font, line, seg_start, font_size);
+                let x1 = line_x_for_offset(&font, line, seg_end, font_size);
+                rects.push(Rect {
+                    x: x0,
+                    y: row as f32 * line_height,
+                    w: (x1 - x0).max(0.),
+                    h: line_height,
+                });
+            }
+        }
+        line_start = line_end + 1;
+    }
+    if rects.is_empty() {
+        let (x, y) = text_offset(text, start, font_size);
+        rects.push(Rect { x, y, w: 0., h: line_height });
+    }
+    rects
+}
+
+/// Closest UTF-8 byte offset inside `text` for point `(x, y)` relative to the text shape's origin.
+pub fn text_index_at(text: &str, x: f32, y: f32, font_size: f32) -> usize {
+    let font = TEXT_FONT.as_scaled(PxScale::from(font_size));
+    let line_height = font_size * LINE_HEIGHT;
+    let line_count = text.split('\n').count();
+    let target_row = (y / line_height).floor().clamp(0., (line_count - 1) as f32) as usize;
+    let mut line_start = 0;
+    for (row, line) in text.split('\n').enumerate() {
+        if row == target_row {
+            return line_start + line_closest_offset(&font, line, x, font_size);
+        }
+        line_start += line.len() + 1;
+    }
+    text.len()
+}
+
+type ColorGlyph = (i32, i32, usize, usize, Vec<u8>);
+
+fn text_mask(mask: &mut Mask, at: Pt, text: &str, font_size: f32) -> Vec<ColorGlyph> {
+    let font = TEXT_FONT.as_scaled(PxScale::from(font_size));
+    let line_height = font_size * LINE_HEIGHT;
+    // CSS line boxes center the font's ascent+descent in the line height.
+    let ab_leading = (line_height - (font.ascent() - font.descent())) / 2.;
+    let mut color_glyphs = Vec::new();
+    for (row, line) in text.split('\n').enumerate() {
+        let line_top = at.y + row as f32 * line_height;
+        if !bundled_covers(line)
+            && let Some((system, font_id)) = fallback_text_system()
+        {
+            let layout = system.layout_line(line, gpui::px(font_size), font_id);
+            let leading = (line_height - f32::from(layout.ascent) - f32::from(layout.descent)) / 2.;
+            let baseline = line_top + leading + f32::from(layout.ascent);
+            for run in &layout.runs {
+                for glyph in &run.glyphs {
+                    let Ok((bounds, size, bytes)) = system.rasterize_glyph_bitmap(
+                        run.font_id,
+                        glyph.id,
+                        gpui::px(font_size),
+                        glyph.is_emoji,
+                    ) else {
+                        continue;
+                    };
+                    let (w, h) = (size.width.0.max(0) as usize, size.height.0.max(0) as usize);
+                    if w == 0 || h == 0 {
+                        continue;
+                    }
+                    let x0 = (at.x + f32::from(glyph.position.x)).floor() as i32 + bounds.origin.x.0;
+                    let y0 = (baseline + f32::from(glyph.position.y)).floor() as i32 + bounds.origin.y.0;
+                    if bytes.len() == w * h {
+                        for gy in 0..h {
+                            for gx in 0..w {
+                                let coverage = bytes[gy * w + gx] as f32 / 255.;
+                                if coverage > 0. {
+                                    mask.add(x0 + gx as i32, y0 + gy as i32, coverage);
+                                }
+                            }
+                        }
+                    } else if bytes.len() == w * h * 4 {
+                        color_glyphs.push((x0, y0, w, h, bytes));
+                    }
+                }
+            }
+            continue;
+        }
+        let baseline = line_top + ab_leading + font.ascent();
         let mut x = at.x;
         let mut previous = None;
         for ch in line.chars() {
@@ -335,6 +592,7 @@ fn text_mask(mask: &mut Mask, at: Pt, text: &str, font_size: f32) {
             }
         }
     }
+    color_glyphs
 }
 
 /// Redaction cell size, scaled to the image so preview and export match (edit.here's formula).
@@ -719,6 +977,116 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn bundled_covers_distinguishes_latin_and_cjk() {
+        assert!(bundled_covers("Hello, world! 123"));
+        assert!(!bundled_covers("日本語"));
+        assert!(!bundled_covers("Hello 日本語"));
+        assert!(!bundled_covers("ひらがな"));
+        assert!(!bundled_covers("カタカナ"));
+    }
+
+    #[test]
+    fn text_geometry_handles_multiline_offsets_and_ranges() {
+        let text = "Hello\nWorld";
+        let font_size = 24.;
+        let (x0, y0) = text_offset(text, 0, font_size);
+        let (x1, y1) = text_offset(text, 5, font_size);
+        let (x2, y2) = text_offset(text, 6, font_size);
+        assert_eq!((x0, y0), (0., 0.));
+        assert!(x1 > 0. && y1 == 0.);
+        assert_eq!(x2, 0.);
+        assert!((y2 - font_size * LINE_HEIGHT).abs() < 0.01);
+
+        let empty = text_range_rects(text, 2..2, font_size);
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].w, 0.);
+
+        let span = text_range_rects(text, 2..9, font_size);
+        assert_eq!(span.len(), 2);
+        assert!(span[0].w > 0. && span[1].w > 0.);
+
+        assert_eq!(text_index_at(text, 0., 0., font_size), 0);
+        assert_eq!(text_index_at(text, 1000., 0., font_size), 5);
+        assert_eq!(text_index_at(text, 0., font_size * LINE_HEIGHT + 1., font_size), 6);
+        assert_eq!(text_index_at(text, 1000., font_size * LINE_HEIGHT + 1., font_size), text.len());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cjk_text_shapes_and_renders_via_os_fallback() {
+        gpui::Application::headless().run(|cx| {
+            set_text_system(cx.text_system().clone());
+
+            let text = "Hello 日本語\nテスト";
+            let font_size = 32.;
+            let (w, h) = text_size(text, font_size);
+            assert!(w > 0. && h > font_size * LINE_HEIGHT);
+
+            let (x_before, y0) = text_offset(text, "Hello ".len(), font_size);
+            let (x_after, y1) = text_offset(text, "Hello 日本".len(), font_size);
+            assert_eq!(y0, 0.);
+            assert_eq!(y1, 0.);
+            assert!(x_after > x_before, "expected CJK advance ({x_after} > {x_before})");
+
+            let rects = text_range_rects(text, "Hello ".len()..text.len(), font_size);
+            assert_eq!(rects.len(), 2);
+            assert!(rects[0].w > 0. && rects[1].w > 0.);
+
+            // Clicking in the left half of the final CJK glyph must place the caret before it.
+            let pair = "日本";
+            let (first_end, _) = text_offset(pair, "日".len(), font_size);
+            let (full_width, _) = text_size(pair, font_size);
+            let last_glyph_w = full_width - first_end;
+            assert!(last_glyph_w > 0.);
+            assert_eq!(
+                text_index_at(pair, first_end + last_glyph_w * 0.25, 0., font_size),
+                "日".len()
+            );
+            assert_eq!(
+                text_index_at(pair, first_end + last_glyph_w * 0.75, 0., font_size),
+                pair.len()
+            );
+
+            let mut image = RgbaImage::from_pixel(320, 120, Rgba([255, 255, 255, 255]));
+            let shape = Shape {
+                kind: Kind::Text(pt(16., 16.), "日本語テスト".into()),
+                color: [220, 30, 30],
+                size: 8.,
+            };
+            draw(&mut image, &shape, 0, false);
+
+            let has_cjk_glyph = fallback_text_system().is_some_and(|(sys, fid)| {
+                let layout = sys.layout_line("日本語", gpui::px(font_size), fid);
+                layout.runs.iter().any(|run| {
+                    run.glyphs.iter().any(|g| {
+                        sys.rasterize_glyph_bitmap(
+                            run.font_id,
+                            g.id,
+                            gpui::px(font_size),
+                            g.is_emoji,
+                        )
+                        .is_ok()
+                    })
+                })
+            });
+            if has_cjk_glyph {
+                let inked = image
+                    .pixels()
+                    .filter(|p| p.0[0] != 255 || p.0[1] != 255 || p.0[2] != 255)
+                    .count();
+                assert!(inked > 50, "expected Japanese glyphs to rasterize ink pixels, got {inked}");
+            }
+
+            // Linux's calloop event loop starts after on_finish_launching, so schedule quit on
+            // the foreground executor so it fires on the first loop tick.
+            cx.spawn(async |cx| {
+                let _ = cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
     }
 }
 
