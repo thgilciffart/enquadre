@@ -9,6 +9,16 @@ pub struct BladeContext {
 }
 
 impl BladeContext {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub(crate) fn hardware() -> anyhow::Result<Self> {
+        let context = Self::new()?;
+        anyhow::ensure!(
+            !context.gpu.device_information().is_software_emulated,
+            "Vulkan selected a software device"
+        );
+        Ok(context)
+    }
+
     pub fn new() -> anyhow::Result<Self> {
         let device_id_forced = match std::env::var("ZED_DEVICE_ID") {
             Ok(val) => parse_pci_id(&val)

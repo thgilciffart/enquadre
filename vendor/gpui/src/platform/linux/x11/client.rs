@@ -52,6 +52,7 @@ use crate::platform::{
     LinuxCommon, PlatformWindow,
     linux::{
         DEFAULT_CURSOR_ICON_NAME, LinuxClient, get_xkb_compose_state, is_within_click_distance,
+        renderer::RendererContext,
         log_cursor_icon_warning, open_uri_internal,
         platform::{DOUBLE_CLICK_INTERVAL, SCROLL_LINES},
         reveal_path_internal,
@@ -175,7 +176,7 @@ pub struct X11ClientState {
     pub(crate) last_mouse_button: Option<MouseButton>,
     pub(crate) last_location: Point<Pixels>,
     pub(crate) current_count: usize,
-
+    renderer_context: RendererContext,
 
     pub(crate) scale_factor: f32,
 
@@ -493,6 +494,7 @@ impl X11Client {
             last_mouse_button: None,
             last_location: Point::new(px(0.0), px(0.0)),
             current_count: 0,
+            renderer_context: RendererContext::default(),
             scale_factor,
 
             xkb_context,
@@ -1474,6 +1476,7 @@ impl LinuxClient for X11Client {
             handle,
             X11ClientStatePtr(Rc::downgrade(&self.0)),
             state.common.foreground_executor.clone(),
+            &state.renderer_context,
             params,
             &state.xcb_connection,
             state.client_side_decorations_supported,

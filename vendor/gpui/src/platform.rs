@@ -8,7 +8,13 @@ mod linux;
 #[cfg(target_os = "macos")]
 mod mac;
 
-#[cfg(all(target_os = "macos", feature = "macos-blade"))]
+#[cfg(any(
+    all(target_os = "macos", feature = "macos-blade"),
+    all(
+        any(target_os = "linux", target_os = "freebsd"),
+        any(feature = "x11", feature = "wayland")
+    ),
+))]
 mod blade;
 
 #[cfg(any(test, feature = "test-support"))]

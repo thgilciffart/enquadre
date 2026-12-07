@@ -11,6 +11,10 @@ The tray icon needs a StatusNotifierItem host. KDE, Xfce, and Cinnamon include o
 
 On X11, Enquadre registers its global shortcut itself, snaps to windows, and can draw the cursor into captures.
 
+## Editor rendering
+
+The Linux editor uses Vulkan on supported GPUs and falls back to CPU rendering when it cannot initialize Vulkan. To force CPU rendering, start Enquadre with `ENQUADRE_RENDERER=cpu`.
+
 ## Wayland
 
 Wayland gives apps no global shortcuts. To capture with a key, bind the key in your desktop's keyboard settings to the command that the welcome window shows. That command runs `--capture` on the executable you started.

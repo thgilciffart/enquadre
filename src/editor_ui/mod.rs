@@ -630,6 +630,12 @@ pub struct EditorView {
 impl EditorView {
     pub fn new(image: RgbaImage, name: SharedString, hooks: Hooks, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let span = crate::debug::span("editor.view_new");
+        #[cfg(target_os = "linux")]
+        if crate::debug::enabled() && let Some(gpu) = window.gpu_specs() {
+            crate::debug::span("editor.renderer").finish_with(|| {
+                format!("software={} device={} driver={}", gpu.is_software_emulated, gpu.device_name, gpu.driver_name)
+            });
+        }
         let (img_w, img_h) = image.dimensions();
         let focus = cx.focus_handle();
         focus.focus(window);

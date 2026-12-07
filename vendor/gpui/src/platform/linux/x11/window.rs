@@ -1,7 +1,8 @@
 use anyhow::{Context as _, anyhow};
 use x11rb::connection::RequestConnection;
 
-use crate::platform::linux::software::{SoftwareRenderer, Surface};
+use crate::platform::linux::{renderer::{Renderer, RendererContext}, software::Surface};
+use as_raw_xcb_connection::AsRawXcbConnection;
 use crate::{
     AnyWindowHandle, Bounds, Decorations, DevicePixels, ForegroundExecutor, GpuSpecs, Modifiers,
     Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow,
@@ -27,7 +28,7 @@ use x11rb::{
 };
 
 use std::{
-    cell::RefCell, fmt::Display, ops::Div, rc::Rc,
+    cell::RefCell, fmt::Display, num::NonZeroU32, ops::Div, ptr::NonNull, rc::Rc,
     sync::Arc,
 };
 
@@ -245,7 +246,7 @@ pub struct X11WindowState {
     pub(crate) last_sync_counter: Option<sync::Int64>,
     bounds: Bounds<Pixels>,
     scale_factor: f32,
-    renderer: SoftwareRenderer,
+    renderer: Renderer,
     display: Rc<dyn PlatformDisplay>,
     input_handler: Option<PlatformInputHandler>,
     appearance: WindowAppearance,
@@ -280,6 +281,31 @@ pub(crate) struct X11WindowStatePtr {
 impl rwh::HasWindowHandle for X11Window {
     fn window_handle(&self) -> Result<rwh::WindowHandle<'_>, rwh::HandleError> {
         unimplemented!()
+    }
+}
+
+struct RawWindow<'a> {
+    connection: &'a XCBConnection,
+    screen: usize,
+    window: u32,
+    visual: u32,
+}
+
+impl rwh::HasWindowHandle for RawWindow<'_> {
+    fn window_handle(&self) -> Result<rwh::WindowHandle<'_>, rwh::HandleError> {
+        let mut handle = rwh::XcbWindowHandle::new(NonZeroU32::new(self.window).ok_or(rwh::HandleError::Unavailable)?);
+        handle.visual_id = NonZeroU32::new(self.visual);
+        // The XCB connection and window are owned by the platform window.
+        Ok(unsafe { rwh::WindowHandle::borrow_raw(handle.into()) })
+    }
+}
+
+impl rwh::HasDisplayHandle for RawWindow<'_> {
+    fn display_handle(&self) -> Result<rwh::DisplayHandle<'_>, rwh::HandleError> {
+        let connection = NonNull::new(self.connection.as_raw_xcb_connection().cast())
+            .ok_or(rwh::HandleError::Unavailable)?;
+        let handle = rwh::XcbDisplayHandle::new(Some(connection), self.screen as i32);
+        Ok(unsafe { rwh::DisplayHandle::borrow_raw(handle.into()) })
     }
 }
 impl rwh::HasDisplayHandle for X11Window {
@@ -347,10 +373,11 @@ pub(crate) fn handle_connection_error(err: ConnectionError) -> anyhow::Error {
 }
 
 impl X11WindowState {
-    pub fn new(
+    fn new(
         handle: AnyWindowHandle,
         client: X11ClientStatePtr,
         executor: ForegroundExecutor,
+        renderer_context: &RendererContext,
         params: WindowParams,
         xcb: &Rc<XCBConnection>,
         client_side_decorations_supported: bool,
@@ -607,13 +634,19 @@ impl X11WindowState {
 
             xcb_flush(xcb);
 
-            let renderer = SoftwareRenderer::new(
-                Surface::x11(xcb.clone(), x_window, visual.depth, visual.id)?,
+            let display = Rc::new(X11Display::new(xcb, scale_factor, x_screen_index)?);
+            let renderer = Renderer::new(
+                renderer_context,
+                &RawWindow {
+                    connection: xcb,
+                    screen: x_screen_index,
+                    window: x_window,
+                    visual: visual.id,
+                },
                 query_render_extent(xcb, x_window)?,
                 false,
-            );
-
-            let display = Rc::new(X11Display::new(xcb, scale_factor, x_screen_index)?);
+                || Surface::x11(xcb.clone(), x_window, visual.depth, visual.id),
+            )?;
 
             Ok(Self {
                 client,
@@ -670,6 +703,7 @@ impl Drop for X11Window {
     fn drop(&mut self) {
         let mut state = self.0.state.borrow_mut();
 
+        state.renderer.destroy();
         let destroy_x_window = maybe!({
             check_reply(
                 || "X11 DestroyWindow failure.",
@@ -708,10 +742,11 @@ enum WmHintPropertyState {
 }
 
 impl X11Window {
-    pub fn new(
+    pub(in crate::platform::linux) fn new(
         handle: AnyWindowHandle,
         client: X11ClientStatePtr,
         executor: ForegroundExecutor,
+        renderer_context: &RendererContext,
         params: WindowParams,
         xcb: &Rc<XCBConnection>,
         client_side_decorations_supported: bool,
@@ -727,6 +762,7 @@ impl X11Window {
                 handle,
                 client,
                 executor,
+                renderer_context,
                 params,
                 xcb,
                 client_side_decorations_supported,
@@ -742,10 +778,11 @@ impl X11Window {
             x_window,
         };
 
-        let state = ptr.state.borrow_mut();
-        ptr.set_wm_properties(state)?;
+        let window = Self(ptr);
+        let state = window.0.state.borrow_mut();
+        window.0.set_wm_properties(state)?;
 
-        Ok(Self(ptr))
+        Ok(window)
     }
 
     fn set_wm_hints<C: Display + Send + Sync + 'static, F: FnOnce() -> C>(
@@ -1435,7 +1472,7 @@ impl PlatformWindow for X11Window {
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         let inner = self.0.state.borrow();
-        inner.renderer.sprite_atlas().clone()
+        inner.renderer.sprite_atlas()
     }
 
     fn show_window_menu(&self, position: Point<Pixels>) {

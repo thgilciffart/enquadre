@@ -32,7 +32,7 @@ use crate::{
     Capslock,
     platform::{
         PlatformAtlas, PlatformInputHandler, PlatformWindow,
-        linux::software::{SoftwareRenderer, Surface},
+        linux::{renderer::{Renderer, RendererContext}, software::Surface},
         linux::wayland::{display::WaylandDisplay, serial::SerialKind},
     },
 };
@@ -73,7 +73,7 @@ pub struct WaylandWindowState {
     outputs: HashMap<ObjectId, Output>,
     display: Option<(ObjectId, Output)>,
     globals: Globals,
-    renderer: SoftwareRenderer,
+    renderer: Renderer,
     bounds: Bounds<Pixels>,
     scale: f32,
     input_handler: Option<PlatformInputHandler>,
@@ -111,14 +111,17 @@ impl WaylandWindowState {
         viewport: Option<wp_viewport::WpViewport>,
         client: WaylandClientStatePtr,
         globals: Globals,
+        renderer_context: &RendererContext,
         options: WindowParams,
     ) -> anyhow::Result<Self> {
-        let renderer = SoftwareRenderer::new(
-            Surface::wayland(globals.clone(), surface.clone()),
+        let renderer = Renderer::new(
+            renderer_context,
+            &RawWindow(&surface),
             size(crate::DevicePixels(options.bounds.size.width.0 as i32),
                  crate::DevicePixels(options.bounds.size.height.0 as i32)),
             true,
-        );
+            || Ok(Surface::wayland(globals.clone(), surface.clone())),
+        )?;
 
         Ok(Self {
             xdg_surface,
@@ -199,6 +202,7 @@ impl Drop for WaylandWindow {
         let surface_id = state.surface.id();
         let client = state.client.clone();
 
+        state.renderer.destroy();
         if let Some(decoration) = &state.decoration {
             decoration.destroy();
         }
@@ -237,6 +241,7 @@ impl WaylandWindow {
     pub fn new(
         handle: AnyWindowHandle,
         globals: Globals,
+        renderer_context: &RendererContext,
         client: WaylandClientStatePtr,
         params: WindowParams,
         appearance: WindowAppearance,
@@ -288,6 +293,7 @@ impl WaylandWindow {
                 viewport,
                 client,
                 globals,
+                renderer_context,
                 params,
             )?)),
             callbacks: Rc::new(RefCell::new(Callbacks::default())),
@@ -737,9 +743,11 @@ where
         .flat_map(S::try_from)
 }
 
-impl rwh::HasWindowHandle for WaylandWindow {
+struct RawWindow<'a>(&'a wl_surface::WlSurface);
+
+impl rwh::HasWindowHandle for RawWindow<'_> {
     fn window_handle(&self) -> Result<rwh::WindowHandle<'_>, rwh::HandleError> {
-        let surface = self.0.surface().id().as_ptr() as *mut libc::c_void;
+        let surface = self.0.id().as_ptr() as *mut libc::c_void;
         let c_ptr = NonNull::new(surface).ok_or(rwh::HandleError::Unavailable)?;
         let handle = rwh::WaylandWindowHandle::new(c_ptr);
         let raw_handle = rwh::RawWindowHandle::Wayland(handle);
@@ -747,11 +755,10 @@ impl rwh::HasWindowHandle for WaylandWindow {
     }
 }
 
-impl rwh::HasDisplayHandle for WaylandWindow {
+impl rwh::HasDisplayHandle for RawWindow<'_> {
     fn display_handle(&self) -> Result<rwh::DisplayHandle<'_>, rwh::HandleError> {
         let display = self
             .0
-            .surface()
             .backend()
             .upgrade()
             .ok_or(rwh::HandleError::Unavailable)?
@@ -761,6 +768,24 @@ impl rwh::HasDisplayHandle for WaylandWindow {
         let handle = rwh::WaylandDisplayHandle::new(c_ptr);
         let raw_handle = rwh::RawDisplayHandle::Wayland(handle);
         Ok(unsafe { rwh::DisplayHandle::borrow_raw(raw_handle) })
+    }
+}
+
+impl rwh::HasWindowHandle for WaylandWindow {
+    fn window_handle(&self) -> Result<rwh::WindowHandle<'_>, rwh::HandleError> {
+        let surface = self.borrow();
+        let raw = RawWindow(&surface.surface).window_handle()?.as_raw();
+        // The surface is owned by the window and outlives the returned handle.
+        Ok(unsafe { rwh::WindowHandle::borrow_raw(raw) })
+    }
+}
+
+impl rwh::HasDisplayHandle for WaylandWindow {
+    fn display_handle(&self) -> Result<rwh::DisplayHandle<'_>, rwh::HandleError> {
+        let surface = self.borrow();
+        let raw = RawWindow(&surface.surface).display_handle()?.as_raw();
+        // The Wayland client connection outlives its windows.
+        Ok(unsafe { rwh::DisplayHandle::borrow_raw(raw) })
     }
 }
 
@@ -993,7 +1018,7 @@ impl PlatformWindow for WaylandWindow {
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         let state = self.borrow();
-        state.renderer.sprite_atlas().clone()
+        state.renderer.sprite_atlas()
     }
 
     fn show_window_menu(&self, position: Point<Pixels>) {
