@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Fixed Copy (Ctrl+C) in the Linux editor on Wayland, which left an empty clipboard instead of the image when the capture was started from a `--capture` shortcut rather than the tray.
+
 ### 0.1.15
 
 - Added an optional Capture sounds toggle in Settings (off by default) that plays a short shutter click on capture confirmation and a completion chime after copying, saving, or copying text with OCR. Both cues are synthesized on first play, so there are no bundled audio files and no audio runtime overhead while sound is off.
