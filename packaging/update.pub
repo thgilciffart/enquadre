@@ -1,0 +1,9 @@
+# Minisign public key used by Enquadre to verify in-app update downloads.
+#
+# Generate a signing key pair once on a trusted machine:
+#   minisign -G -p packaging/update.pub -s enquadre-update.key
+#
+# Store the secret key in the MINISIGN_SECRET_KEY repository secret (and
+# MINISIGN_PASSWORD if the key is encrypted), then commit the public key here
+# (or set the ENQUADRE_UPDATE_PUBKEY repository variable). Until a public key is
+# configured, Enquadre stays notify-only and opens GitHub Releases in the browser.

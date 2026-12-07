@@ -42,7 +42,7 @@ measured with default settings on one machine per platform. windows uses the 0.1
 
 - **plain native tray.** runs with no ui framework loaded, so windows idle memory stays at 1.2 MiB.
 - **separate gpui editor.** starts only when you annotate and exits on close so nothing stays in ram.
-- **offline by default.** no account, no cloud drive, and no telemetry. direct installs check `enquadre.micr.dev/latest.json` daily (disable in settings; package managers skip it).
+- **offline by default.** no account, no cloud drive, and no telemetry. direct installs check `enquadre.micr.dev/latest.json` daily and can install verified updates in place (disable in settings; package managers skip it).
 - **finished scope.** updates fix bugs, cut latency or footprint, and add small quality-of-life refinements instead of growing into a 500 MB recorder or cloud suite.
 
 ## install

@@ -87,5 +87,7 @@ The release workflow, `.github/workflows/release.yml`, rejects a tag that does n
 - It packages the Windows installer and portable zip with NSIS from `packaging/windows/`.
 - It signs, notarizes, and packages the macOS disk images.
 - It packages the Linux AppImage, Flatpak, and tarball with `packaging/linux/package.sh`.
-- It writes `SHA256SUMS.txt`, the Scoop manifest, and the Homebrew cask.
+- It writes `SHA256SUMS.txt`, signs it into `SHA256SUMS.txt.minisig` when `MINISIGN_SECRET_KEY` is set (with optional `MINISIGN_PASSWORD`), and writes the Scoop manifest and Homebrew cask.
 - It publishes a GitHub release with every file.
+
+To enable in-app updates on release builds, generate a minisign key pair (`minisign -G -p packaging/update.pub -s enquadre-update.key`), store the secret key in `MINISIGN_SECRET_KEY` (and `MINISIGN_PASSWORD` if encrypted), and commit `packaging/update.pub` or set the `ENQUADRE_UPDATE_PUBKEY` repository variable. Builds without a public key stay notify-only.

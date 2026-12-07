@@ -6,6 +6,7 @@ Unicode true
 !include "MUI2.nsh"
 !include "x64.nsh"
 !include "WinVer.nsh"
+!include "FileFunc.nsh"
 
 Name "Enquadre"
 OutFile "${OUTPUT}"
@@ -76,6 +77,13 @@ Section "Enquadre"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
+  ; Silent in-app updates pass /S /RELAUNCH /D=<dir> so the updated tray starts automatically.
+  ${GetParameters} $R0
+  ClearErrors
+  ${GetOptions} $R0 "/RELAUNCH" $R1
+  ${IfNot} ${Errors}
+    Exec '"$INSTDIR\Enquadre.exe"'
+  ${EndIf}
 SectionEnd
 
 Section "Uninstall"

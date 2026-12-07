@@ -124,6 +124,14 @@ static UPDATE_RESULTS: std::sync::Mutex<
     std::collections::VecDeque<(bool, Result<crate::update::CheckResult, String>)>,
 > = std::sync::Mutex::new(std::collections::VecDeque::new());
 
+static UPDATE_INSTALLS: std::sync::Mutex<
+    std::collections::VecDeque<(
+        crate::update::Release,
+        Option<String>,
+        Result<crate::update::InstalledUpdate, String>,
+    )>,
+> = std::sync::Mutex::new(std::collections::VecDeque::new());
+
 fn file_balloon_active() -> bool {
     APP.with(|app| {
         let app = app.borrow();
@@ -175,20 +183,21 @@ pub(super) fn notify_error(message: &str) {
     }
 }
 
-/// A notification about an available update; clicking it opens the release page. If a saved-file
-/// balloon is currently displayed, defers showing the update balloon until that balloon finishes
-/// so clicking the visible saved-file balloon never opens the release page by mistake.
-pub(super) fn notify_update(message: &str, url: &str) {
+/// A notification about an available update; clicking it either starts the in-place update or
+/// opens the release page. If a saved-file balloon is currently displayed, defers showing the
+/// update balloon until that balloon finishes so clicking the visible saved-file balloon never
+/// triggers an update by mistake.
+pub(super) fn notify_update(message: &str, target: NotificationTarget) {
     if file_balloon_active() {
         APP.with(|app| {
-            app.borrow_mut().pending_update_balloon = Some((message.to_owned(), url.to_owned()));
+            app.borrow_mut().pending_update_balloon = Some((message.to_owned(), target));
         });
         return;
     }
     if show_notification(message) {
         APP.with(|app| {
             let mut app = app.borrow_mut();
-            app.notified = Some(NotificationTarget::Url(url.to_owned()));
+            app.notified = Some(target);
             app.balloon_shown_at = Some(std::time::Instant::now());
         });
     }
@@ -196,8 +205,123 @@ pub(super) fn notify_update(message: &str, url: &str) {
 
 pub(super) fn flush_pending_update_balloon() {
     let pending = APP.with(|app| app.borrow_mut().pending_update_balloon.take());
-    if let Some((message, url)) = pending {
-        notify_update(&message, &url);
+    if let Some((message, target)) = pending {
+        notify_update(&message, target);
+    }
+}
+
+pub(super) fn start_update_install(release: crate::update::Release, reply_id: Option<String>) -> bool {
+    let tray = APP.with(|app| {
+        let mut app = app.borrow_mut();
+        if app.updating {
+            None
+        } else {
+            app.updating = true;
+            Some(app.tray as usize)
+        }
+    });
+    let Some(tray_addr) = tray else { return false };
+    if show_notification(&format!("Updating to Enquadre v{}...", release.version)) {
+        APP.with(|app| {
+            let mut app = app.borrow_mut();
+            app.notified = None;
+            app.balloon_shown_at = Some(std::time::Instant::now());
+        });
+    }
+    let worker = std::thread::spawn(move || {
+        let outcome = crate::update::install_update(&release);
+        let posted = if let Ok(mut queue) = UPDATE_INSTALLS.lock() {
+            queue.push_back((release, reply_id.clone(), outcome));
+            if unsafe { PostMessageW(tray_addr as HWND, UPDATE_INSTALLED, 0, 0) } == 0 {
+                queue.pop_back();
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+        if !posted && let Some(id) = reply_id.as_deref() {
+            crate::update::write_win_update_reply(
+                id,
+                Err("The Enquadre tray closed before finishing the update."),
+            );
+        }
+    });
+    let previous = APP.with(|app| app.borrow_mut().update_worker.replace(worker));
+    if let Some(previous) = previous {
+        let _ = previous.join();
+    }
+    true
+}
+
+pub(super) unsafe fn handle_update_copydata(lp: LPARAM) -> LRESULT {
+    use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
+
+    if lp == 0 {
+        return 0;
+    }
+    let cds = unsafe { &*(lp as *const COPYDATASTRUCT) };
+    if cds.dwData != crate::update::UPDATE_COPYDATA_TAG
+        || cds.lpData.is_null()
+        || cds.cbData == 0
+        || cds.cbData as usize > crate::update::MAX_IPC_BYTES
+    {
+        return 0;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(cds.lpData.cast::<u8>(), cds.cbData as usize) };
+    let Some((reply_id, release)) = crate::update::parse_win_update_request(bytes) else {
+        return 0;
+    };
+    if start_update_install(release, Some(reply_id)) {
+        crate::update::COPYDATA_ACCEPTED as LRESULT
+    } else {
+        crate::update::COPYDATA_BUSY as LRESULT
+    }
+}
+
+fn finish_update_outcome(
+    installed: crate::update::InstalledUpdate,
+    reply_id: Option<&str>,
+) -> Result<(), String> {
+    let tray = APP.with(|app| app.borrow().tray);
+    if tray.is_null() {
+        return Err("Tray window is no longer available.".to_owned());
+    }
+    // Remove the tray icon before spawning Setup.exe or the relaunched process so no stale icon
+    // remains in the notification area.
+    tray_icon(tray, NIM_DELETE);
+    if let Err(err) = crate::update::spawn_after_exit(&installed.outcome, std::process::id()) {
+        tray_icon(tray, NIM_ADD);
+        return Err(err);
+    }
+    APP.with(|app| app.borrow_mut().completed_update = Some(installed));
+    if let Some(id) = reply_id {
+        crate::update::write_win_update_reply(id, Ok(()));
+    }
+    unsafe { DestroyWindow(tray) };
+    Ok(())
+}
+
+pub(super) fn drain_update_installs() {
+    loop {
+        let next = UPDATE_INSTALLS.lock().ok().and_then(|mut queue| queue.pop_front());
+        let Some((release, reply_id, outcome)) = next else {
+            break;
+        };
+        match outcome.and_then(|installed| finish_update_outcome(installed, reply_id.as_deref())) {
+            Ok(()) => return,
+            Err(error) => {
+                APP.with(|app| app.borrow_mut().updating = false);
+                if let Some(id) = reply_id.as_deref() {
+                    crate::update::write_win_update_reply(id, Err(&error));
+                }
+                notify_update(
+                    &format!("Could not update Enquadre: {error} Click to open the release page."),
+                    NotificationTarget::Url(release.url),
+                );
+            }
+        }
     }
 }
 
@@ -237,10 +361,17 @@ fn handle_update_result(
     match outcome {
         Ok(crate::update::CheckResult::UpdateAvailable(release)) => {
             APP.with(|app| app.borrow_mut().available_update = Some(release.clone()));
-            notify_update(
-                &format!("Enquadre v{} is available. Click to open the download page.", release.version),
-                &release.url,
-            );
+            if release.can_install() {
+                notify_update(
+                    &format!("Enquadre v{} is available. Click to update.", release.version),
+                    NotificationTarget::Update(release),
+                );
+            } else {
+                notify_update(
+                    &format!("Enquadre v{} is available. Click to open the download page.", release.version),
+                    NotificationTarget::Url(release.url),
+                );
+            }
         }
         Ok(crate::update::CheckResult::UpToDate) if manual => {
             if show_notification(&format!("Enquadre {} is up to date.", env!("CARGO_PKG_VERSION"))) {
@@ -290,9 +421,14 @@ pub(super) fn tray_menu(hwnd: HWND) {
     const UPDATE: usize = 14;
     const DELAY: usize = 20; // 20 + seconds
     let previous = unsafe { GetForegroundWindow() };
-    let (shortcut, snap, available_update) = APP.with(|app| {
+    let (shortcut, snap, available_update, updating) = APP.with(|app| {
         let app = app.borrow();
-        (app.shortcut.map(shortcut_name), settings::load().snap, app.available_update.clone())
+        (
+            app.shortcut.map(shortcut_name),
+            settings::load().snap,
+            app.available_update.clone(),
+            app.updating,
+        )
     });
     // The shortcut sits right-aligned after the tab, where menus show accelerators.
     let capture_label = shortcut.map_or("Capture".to_owned(), |s| format!("Capture\t{s}"));
@@ -345,14 +481,22 @@ pub(super) fn tray_menu(hwnd: HWND) {
         AppendMenuW(popup, MF_STRING | check(starts_with_windows()), STARTUP, w!("Start with Windows"));
         AppendMenuW(popup, MF_STRING, SETTINGS, w!("Settings..."));
         if !crate::update::install_method().is_managed() {
-            let label = match &available_update {
-                Some(release) => format!("Update available (v{})...", release.version),
-                None => "Check for updates".to_owned(),
+            let (label, flags) = if updating {
+                ("Updating...".to_owned(), MF_STRING | MF_GRAYED)
+            } else {
+                match &available_update {
+                    Some(release) if release.can_install() => {
+                        (format!("Update to v{}", release.version), MF_STRING)
+                    }
+                    Some(release) => (format!("Update available (v{})...", release.version), MF_STRING),
+                    None => ("Check for updates".to_owned(), MF_STRING),
+                }
             };
-            AppendMenuW(popup, MF_STRING, UPDATE, text16(&label).as_ptr());
+            AppendMenuW(popup, flags, UPDATE, text16(&label).as_ptr());
         }
         AppendMenuW(popup, MF_SEPARATOR, 0, null());
-        AppendMenuW(popup, MF_STRING, QUIT, w!("Quit"));
+        let quit_flags = if updating { MF_STRING | MF_GRAYED } else { MF_STRING };
+        AppendMenuW(popup, quit_flags, QUIT, w!("Quit"));
         // Bold marks what a left click on the icon does.
         SetMenuDefaultItem(popup, CAPTURE as u32, 0);
         let mut point = POINT::default();
@@ -399,8 +543,14 @@ pub(super) fn tray_menu(hwnd: HWND) {
             SNAP => toggle_snap(),
             SETTINGS => open_shortcut_window("--settings"),
             UPDATE => {
-                if let Some(release) = available_update {
-                    crate::update::open_release_page(&release.url);
+                if updating {
+                    // Already installing on a worker thread.
+                } else if let Some(release) = available_update {
+                    if release.can_install() {
+                        let _ = start_update_install(release, None);
+                    } else {
+                        crate::update::open_release_page(&release.url);
+                    }
                 } else {
                     let start = APP.with(|app| {
                         let mut app = app.borrow_mut();
@@ -430,7 +580,9 @@ pub(super) fn tray_menu(hwnd: HWND) {
                 begin_countdown(settings::load().quick_actions(settings::Trigger::Main), (n - DELAY) as u8);
             }
             QUIT => {
-                DestroyWindow(hwnd);
+                if !APP.with(|app| app.borrow().updating) {
+                    DestroyWindow(hwnd);
+                }
             }
             _ => {}
         }
@@ -515,6 +667,7 @@ pub(super) fn run_tray() {
         }
         mutex
     };
+    crate::update::cleanup_after_update();
     let ok = {
         let _span = crate::debug::span("win.init_tray");
         init_tray()
@@ -527,6 +680,11 @@ pub(super) fn run_tray() {
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+        // Wait for any active update worker so quitting cannot interrupt a portable swap mid-rename.
+        let worker = APP.with(|app| app.borrow_mut().update_worker.take());
+        if let Some(worker) = worker {
+            let _ = worker.join();
         }
         let icon = APP.with(|app| app.borrow().icon);
         if !icon.is_null() {

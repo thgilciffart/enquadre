@@ -200,6 +200,8 @@ struct State {
     available_update: Option<crate::update::Release>,
     /// True while a manual update check is in flight.
     checking_updates: bool,
+    /// True while an in-place update is downloading or installing.
+    updating: bool,
 }
 
 /// Dedicated report pipe fd inherited by children that report back to a coordinator.
@@ -406,6 +408,7 @@ fn state() -> &'static Mutex<State> {
             last: HashMap::new(),
             available_update: None,
             checking_updates: false,
+            updating: false,
         })
     })
 }

@@ -36,13 +36,45 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm run build
-      # Release manifest read by the app's update check (src/update.rs, MANIFEST_URL). Serving it
-      # from the site avoids the GitHub API's 60 requests an hour per IP. release.yml dispatches
-      # this workflow after publishing, so the file follows each release.
+      # Release manifest read by the app's update check and in-place updater (src/update/mod.rs,
+      # MANIFEST_URL). Serving it from the site avoids the GitHub API's 60 requests an hour per IP.
+      # release.yml dispatches this workflow after publishing, so the file follows each release.
       - name: Release manifest
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '{tag_name, html_url}' > out/latest.json
+        run: |
+          python3 - <<'PY' > out/latest.json
+          import json, os, subprocess
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          raw = subprocess.check_output(["gh", "api", f"repos/{repo}/releases/latest"], text=True)
+          release = json.loads(raw)
+          out = {
+              "tag_name": release["tag_name"],
+              "html_url": release["html_url"],
+          }
+          suffixes = ("-Setup.exe", "-portable.zip", ".dmg", ".AppImage", ".tar.xz")
+          assets = {}
+          by_name = {}
+          for asset in release.get("assets", []):
+              name = asset.get("name", "")
+              url = asset.get("browser_download_url", "")
+              size = asset.get("size", 0)
+              by_name[name] = asset
+              if name.endswith(suffixes) and url and size > 0:
+                  assets[name] = {"url": url, "size": size}
+          if assets:
+              out["assets"] = assets
+          if "SHA256SUMS.txt" in by_name and "SHA256SUMS.txt.minisig" in by_name:
+              def fetch_asset(asset):
+                  return subprocess.check_output(
+                      ["gh", "api", "-H", "Accept: application/octet-stream", f"repos/{repo}/releases/assets/{asset['id']}"],
+                      text=True,
+                  )
+              out["sha256sums"] = fetch_asset(by_name["SHA256SUMS.txt"])
+              out["sha256sums_sig"] = fetch_asset(by_name["SHA256SUMS.txt.minisig"])
+          print(json.dumps(out, indent=2, sort_keys=True))
+          PY
       - run: npm run verify
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
         with:

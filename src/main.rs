@@ -100,6 +100,23 @@ fn desktop_command_quotes_portable_installations() {
     );
 }
 
+#[test]
+fn extracts_wait_pid_flag_before_double_dash() {
+    let args = |items: &[&str]| items.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+    assert_eq!(
+        extract_wait_pid(args(&["--wait-pid", "1234", "--settings"])),
+        (Some(1234), args(&["--settings"]))
+    );
+    assert_eq!(
+        extract_wait_pid(args(&["--wait-pid=5678"])),
+        (Some(5678), args(&[]))
+    );
+    assert_eq!(
+        extract_wait_pid(args(&["--", "--wait-pid", "999"])),
+        (None, args(&["--", "--wait-pid", "999"]))
+    );
+}
+
 /// One executable, three roles:
 /// - `Enquadre.exe`: the tray app (hotkey, capture screen, Copy/Save). Plain Win32, no GPUI, so
 ///   it idles at a few MB.
@@ -108,9 +125,46 @@ fn desktop_command_quotes_portable_installations() {
 /// - `Enquadre.exe <image>`: just the editor on that file.
 /// - `Enquadre.exe --settings`: the settings window (`settings_ui`), started from the tray.
 /// Editor processes exit when their window closes.
+/// Extracts `--wait-pid <pid>` (used when relaunching after an in-place update) before `--`.
+fn extract_wait_pid(args: Vec<std::ffi::OsString>) -> (Option<u32>, Vec<std::ffi::OsString>) {
+    let mut wait_pid = None;
+    let mut rest = Vec::with_capacity(args.len());
+    let mut iter = args.into_iter();
+    let mut literal = false;
+    while let Some(arg) = iter.next() {
+        if !literal && arg == "--" {
+            literal = true;
+            rest.push(arg);
+            continue;
+        }
+        if !literal {
+            if arg == "--wait-pid" {
+                if let Some(pid) = iter.next().and_then(|v| v.to_str()?.parse::<u32>().ok()) {
+                    wait_pid = Some(pid);
+                }
+                continue;
+            }
+            if let Some(pid) = arg
+                .to_str()
+                .and_then(|s| s.strip_prefix("--wait-pid="))
+                .and_then(|s| s.parse::<u32>().ok())
+            {
+                wait_pid = Some(pid);
+                continue;
+            }
+        }
+        rest.push(arg);
+    }
+    (wait_pid, rest)
+}
+
 #[cfg(windows)]
 fn main() {
     let (cli_debug, args) = debug::extract_flag(std::env::args_os().skip(1));
+    let (wait_pid, args) = extract_wait_pid(args);
+    if let Some(pid) = wait_pid {
+        update::wait_for_pid(pid);
+    }
     let mut args = args.into_iter();
     let (role, launch) = match args.next() {
         None => ("tray", Some(win::Launch::Tray)),
@@ -138,6 +192,10 @@ fn main() {
 #[cfg(not(windows))]
 fn main() {
     let (cli_debug, args) = debug::extract_flag(std::env::args_os().skip(1));
+    let (wait_pid, args) = extract_wait_pid(args);
+    if let Some(pid) = wait_pid {
+        update::wait_for_pid(pid);
+    }
     let mut args = args.into_iter();
     enum Action {
         Unix(unix::Launch),

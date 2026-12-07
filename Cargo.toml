@@ -25,6 +25,7 @@ libdeflater = "1.26"
 
 [dependencies]
 bsdiff = "0.2.1"
+minisign-verify = "0.3"
 miniz_oxide = "0.9"
 serde_json = "1"
 sha2 = "0.10"

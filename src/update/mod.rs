@@ -1,14 +1,14 @@
-//! Release checks against the release manifest on the Enquadre site, respecting how Enquadre was
-//! installed.
+//! Release checks and verified in-place updates against the release manifest on the Enquadre site,
+//! respecting how Enquadre was installed.
 //!
 //! Direct installs (Windows installer/portable zip, macOS DMG, Linux AppImage or tarball) fetch
 //! `https://enquadre.micr.dev/latest.json` at most once every 24 hours in the background unless disabled in settings
-//! (`check-updates off`), and open the release page in the browser when the user chooses to
-//! update. The manifest holds the `tag_name` and `html_url` of GitHub's latest release; the site's
-//! deploy workflow writes it after every release (`.github/workflows/pages.yml`). It replaces the
-//! unauthenticated GitHub API, which allows 60 requests an hour per IP address, so users behind a
-//! shared address (VPN, carrier NAT, office network) saw rate-limit errors. Installs managed by a package manager (Homebrew, Scoop, Flatpak, Snap, or a Linux
-//! distro package) defer to that package manager and skip background checks completely.
+//! (`check-updates off`). When a signed manifest and embedded minisign public key are present,
+//! direct installs download the matching GitHub Release artifact, verify its Ed25519 signature and
+//! SHA-256 checksum, swap the install in place, and relaunch. Unsigned or dev builds without an
+//! embedded public key stay notify-only and open the GitHub Releases page in the browser. Installs
+//! managed by a package manager (Homebrew, Scoop, Flatpak, Snap, or a Linux distro package) defer
+//! to that package manager and skip update checks completely.
 //!
 //! Transport uses the OS's own HTTPS stack (WinHTTP on Windows, `curl` on macOS and Linux) so no
 //! HTTP or TLS crate is pulled into the release binary.
@@ -18,11 +18,28 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod apply;
 mod install;
-pub use install::{InstallMethod, install_method};
+#[cfg(windows)]
+pub use apply::{
+    COPYDATA_ACCEPTED, COPYDATA_BUSY, InstalledUpdate, MAX_IPC_BYTES, UPDATE_COPYDATA_TAG,
+    parse_win_update_request, write_win_update_reply,
+};
+#[cfg(not(windows))]
+pub use apply::{TrayUpdateRequest, remove_tray_socket, start_tray_ipc, waited_for_relaunch};
+pub use apply::{
+    TrayDispatch, cleanup_after_update, install_update, request_tray_update, spawn_after_exit,
+    wait_for_pid,
+};
+pub use install::{InstallMethod, install_method, update_package};
 
 pub const RELEASES_URL: &str = "https://github.com/Microck/enquadre/releases";
 const RELEASES_PREFIX: &str = "https://github.com/Microck/enquadre/releases/";
+const DOWNLOAD_PREFIX: &str = "https://github.com/Microck/enquadre/releases/download/";
+/// Maximum accepted size for a single release package (64 MiB).
+const MAX_ASSET_BYTES: u64 = 64 * 1024 * 1024;
+/// Minisign public key embedded at build time via `ENQUADRE_UPDATE_PUBKEY` or `packaging/update.pub`.
+const EMBEDDED_UPDATE_PUBKEY: &str = env!("ENQUADRE_EMBEDDED_UPDATE_PUBKEY");
 /// Host and path of the release manifest. Keep in sync with the `latest.json` step in pages.yml.
 #[cfg(windows)]
 const MANIFEST_HOST: &str = "enquadre.micr.dev";
@@ -145,11 +162,104 @@ pub fn is_stable_update(current: &Version, candidate: &Version) -> bool {
     candidate.prerelease.is_none() && candidate > current
 }
 
+/// One downloadable release artifact advertised in `latest.json`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub url: String,
+    pub size: u64,
+}
+
+/// Minisign-signed checksum manifest and asset metadata for in-place updates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedManifest {
+    pub sha256sums: String,
+    pub sha256sums_sig: String,
+    pub assets: Vec<ReleaseAsset>,
+}
+
+impl SignedManifest {
+    pub fn asset(&self, name: &str) -> Option<&ReleaseAsset> {
+        self.assets.iter().find(|asset| asset.name == name)
+    }
+}
+
 /// Information about a newer release on GitHub.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Release {
     pub version: Version,
     pub url: String,
+    pub manifest: Option<SignedManifest>,
+}
+
+impl Release {
+    /// True when this build has an embedded public key, a supported direct install target, and a
+    /// signed manifest entry for that target asset.
+    pub fn can_install(&self) -> bool {
+        if embedded_public_key().is_none() || !transport_available() {
+            return false;
+        }
+        let Some(package) = update_package() else {
+            return false;
+        };
+        let Some(manifest) = &self.manifest else {
+            return false;
+        };
+        let asset_name = package.asset_name(&self.version);
+        manifest
+            .asset(&asset_name)
+            .is_some_and(|asset| safe_download_url(&asset.url).is_some() && asset.size > 0 && asset.size <= MAX_ASSET_BYTES)
+    }
+
+    /// Serializes this release into the same JSON schema read by `parse_latest_release` so
+    /// Settings can forward a discovered release to the live tray process over IPC.
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("tag_name".into(), serde_json::Value::String(format!("v{}", self.version)));
+        obj.insert("html_url".into(), serde_json::Value::String(self.url.clone()));
+        if let Some(manifest) = &self.manifest {
+            let mut assets = serde_json::Map::new();
+            for asset in &manifest.assets {
+                assets.insert(
+                    asset.name.clone(),
+                    serde_json::json!({
+                        "url": asset.url,
+                        "size": asset.size,
+                    }),
+                );
+            }
+            obj.insert("assets".into(), serde_json::Value::Object(assets));
+            obj.insert("sha256sums".into(), serde_json::Value::String(manifest.sha256sums.clone()));
+            obj.insert(
+                "sha256sums_sig".into(),
+                serde_json::Value::String(manifest.sha256sums_sig.clone()),
+            );
+        }
+        serde_json::Value::Object(obj)
+    }
+
+    /// Reconstructs a `Release` from JSON using the same validation rules as `parse_latest_release`.
+    pub(crate) fn from_json(value: &serde_json::Value) -> Option<Self> {
+        let obj = value.as_object()?;
+        if obj.get("draft").and_then(serde_json::Value::as_bool).unwrap_or(false)
+            || obj.get("prerelease").and_then(serde_json::Value::as_bool).unwrap_or(false)
+        {
+            return None;
+        }
+        let tag = obj.get("tag_name")?.as_str()?;
+        let version = Version::parse(tag)?;
+        let fallback = format!("{RELEASES_PREFIX}tag/{tag}");
+        let raw_url = obj.get("html_url").and_then(serde_json::Value::as_str).unwrap_or(&fallback);
+        let url = safe_release_url(raw_url).to_owned();
+        let manifest = parse_signed_manifest(obj);
+        Some(Self { version, url, manifest })
+    }
+}
+
+/// Returns the minisign public key compiled into this binary, if configured.
+pub fn embedded_public_key() -> Option<&'static str> {
+    let key = EMBEDDED_UPDATE_PUBKEY.trim();
+    (!key.is_empty()).then_some(key)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -202,7 +312,79 @@ pub fn evaluate_release(current: &Version, json: &str) -> Result<CheckResult, St
     }
 }
 
-/// Parses top-level fields from the release manifest, a subset of a GitHub release object.
+/// Restricts asset download URLs to Enquadre's own GitHub Releases download namespace.
+pub fn safe_download_url(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix(DOWNLOAD_PREFIX)?;
+    if rest.is_empty()
+        || url.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '?' | '#'))
+    {
+        return None;
+    }
+    let lower = rest.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+        return None;
+    }
+    if rest.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+        return None;
+    }
+    Some(url)
+}
+
+/// Verifies `SHA256SUMS.txt` against its minisign Ed25519 signature and trusted comment for
+/// `version`, then returns the lowercase 64-hex SHA-256 digest for `asset_name`.
+pub fn verify_signed_sums(
+    pubkey_b64: &str,
+    version: &Version,
+    sums_text: &str,
+    sig_text: &str,
+    asset_name: &str,
+) -> Result<String, String> {
+    let pk = minisign_verify::PublicKey::from_base64(pubkey_b64.trim())
+        .map_err(|_| "Invalid embedded update public key.".to_owned())?;
+    let sig = minisign_verify::Signature::decode(sig_text)
+        .map_err(|_| "Release signature could not be parsed.".to_owned())?;
+    pk.verify(sums_text.as_bytes(), &sig, false)
+        .map_err(|_| "Release signature verification failed.".to_owned())?;
+    let expected_comment = format!("enquadre-release:v{version}");
+    if sig.trusted_comment().trim() != expected_comment {
+        return Err("Release signature does not match the advertised version.".to_owned());
+    }
+    lookup_sha256(sums_text, asset_name)
+}
+
+/// Finds the unique SHA-256 digest for `asset_name` in a `sha256sum` manifest.
+pub fn lookup_sha256(sums_text: &str, asset_name: &str) -> Result<String, String> {
+    let mut found: Option<String> = None;
+    for raw_line in sums_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((hash, rest)) = line.split_once(|c: char| c.is_ascii_whitespace()) else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let filename = rest.strip_prefix('*').unwrap_or(rest);
+        if filename != asset_name {
+            continue;
+        }
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("Malformed SHA-256 digest for {asset_name}."));
+        }
+        let digest = hash.to_ascii_lowercase();
+        if let Some(prev) = &found {
+            if prev != &digest {
+                return Err(format!("Conflicting checksum entries for {asset_name}."));
+            }
+        } else {
+            found = Some(digest);
+        }
+    }
+    found.ok_or_else(|| format!("Checksum for {asset_name} was not found in SHA256SUMS.txt."))
+}
+
+/// Parses top-level fields from the release manifest, a subset of a GitHub release object plus
+/// optional signed update metadata written by `.github/workflows/pages.yml`.
 pub fn parse_latest_release(json: &str) -> Result<Option<Release>, String> {
     let value: serde_json::Value =
         serde_json::from_str(json).map_err(|err| format!("invalid release JSON: {err}"))?;
@@ -220,7 +402,34 @@ pub fn parse_latest_release(json: &str) -> Result<Option<Release>, String> {
     let fallback = format!("{RELEASES_PREFIX}tag/{tag}");
     let raw_url = obj.get("html_url").and_then(serde_json::Value::as_str).unwrap_or(&fallback);
     let url = safe_release_url(raw_url).to_owned();
-    Ok(Some(Release { version, url }))
+    let manifest = parse_signed_manifest(obj);
+    Ok(Some(Release { version, url, manifest }))
+}
+
+fn parse_signed_manifest(obj: &serde_json::Map<String, serde_json::Value>) -> Option<SignedManifest> {
+    let sha256sums = obj.get("sha256sums")?.as_str()?.to_owned();
+    let sha256sums_sig = obj.get("sha256sums_sig")?.as_str()?.to_owned();
+    if sha256sums.is_empty() || sha256sums_sig.is_empty() {
+        return None;
+    }
+    let assets_obj = obj.get("assets")?.as_object()?;
+    let mut assets = Vec::with_capacity(assets_obj.len());
+    for (name, entry) in assets_obj {
+        let Some(map) = entry.as_object() else { continue };
+        let Some(url) = map.get("url").and_then(serde_json::Value::as_str) else { continue };
+        let Some(size) = map.get("size").and_then(serde_json::Value::as_u64) else { continue };
+        if let Some(valid_url) = safe_download_url(url)
+            && size > 0
+            && size <= MAX_ASSET_BYTES
+        {
+            assets.push(ReleaseAsset {
+                name: name.clone(),
+                url: valid_url.to_owned(),
+                size,
+            });
+        }
+    }
+    (!assets.is_empty()).then_some(SignedManifest { sha256sums, sha256sums_sig, assets })
 }
 
 /// Dedicated state file next to `settings.txt` storing the Unix timestamp (seconds) of the last
@@ -532,6 +741,205 @@ fn fetch_latest_release_json() -> Result<String, String> {
     Ok(body.to_owned())
 }
 
+#[cfg(not(windows))]
+fn sha256_file(path: &Path) -> Result<(u64, String), String> {
+    use sha2::{Digest, Sha256};
+    let mut file = std::fs::File::open(path).map_err(|e| format!("Could not open downloaded update: {e}"))?;
+    let mut hasher = Sha256::new();
+    let bytes = std::io::copy(&mut file, &mut hasher)
+        .map_err(|e| format!("Could not verify downloaded update: {e}"))?;
+    Ok((bytes, format!("{:x}", hasher.finalize())))
+}
+
+/// Downloads `url` to `dest` over HTTPS and verifies both its exact byte size and SHA-256 digest.
+pub(crate) fn download_verified(
+    url: &str,
+    dest: &Path,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> Result<(), String> {
+    let valid_url = safe_download_url(url)
+        .ok_or_else(|| "Update download URL is outside Enquadre's GitHub Releases.".to_owned())?;
+    if expected_size == 0 || expected_size > MAX_ASSET_BYTES {
+        return Err("Update download size is out of bounds.".to_owned());
+    }
+    let result = download_raw(valid_url, dest, expected_size, expected_sha256);
+    if result.is_err() {
+        let _ = std::fs::remove_file(dest);
+    }
+    result
+}
+
+#[cfg(windows)]
+fn download_raw(url: &str, dest: &Path, expected_size: u64, expected_sha256: &str) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    use std::ffi::c_void;
+    use std::io::Write;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Networking::WinHttp::*;
+    use windows_sys::w;
+
+    struct Handle(*mut c_void);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { WinHttpCloseHandle(self.0) };
+            }
+        }
+    }
+
+    let url_path = url
+        .strip_prefix("https://github.com")
+        .ok_or_else(|| "Unexpected update host.".to_owned())?;
+    let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain([0]).collect() };
+    let agent = wide(&user_agent());
+    let session = Handle(unsafe {
+        WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0)
+    });
+    if session.0.is_null() {
+        return Err("Could not initialize WinHTTP.".to_owned());
+    }
+    unsafe { WinHttpSetTimeouts(session.0, 15_000, 15_000, 30_000, 120_000) };
+
+    let host = wide("github.com");
+    let connect = Handle(unsafe {
+        WinHttpConnect(session.0, host.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0)
+    });
+    if connect.0.is_null() {
+        return Err("Could not connect to GitHub Releases.".to_owned());
+    }
+    let path = wide(url_path);
+    let request = Handle(unsafe {
+        WinHttpOpenRequest(
+            connect.0,
+            w!("GET"),
+            path.as_ptr(),
+            null(),
+            null(),
+            null(),
+            WINHTTP_FLAG_SECURE,
+        )
+    });
+    if request.0.is_null() {
+        return Err("Could not open download request.".to_owned());
+    }
+
+    // Follow GitHub's HTTPS-to-HTTPS CDN redirect while blocking any downgrade to plain HTTP.
+    let policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+    let set_ok = unsafe {
+        WinHttpSetOption(
+            request.0,
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            (&policy as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    if set_ok == 0 {
+        return Err("Could not configure HTTPS redirect policy.".to_owned());
+    }
+
+    let sent = unsafe { WinHttpSendRequest(request.0, null(), 0, null(), 0, 0, 0) };
+    if sent == 0 || unsafe { WinHttpReceiveResponse(request.0, null_mut()) } == 0 {
+        return Err("Could not download the update from GitHub Releases.".to_owned());
+    }
+
+    let mut status: u32 = 0;
+    let mut status_len = std::mem::size_of::<u32>() as u32;
+    let queried = unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            null(),
+            (&mut status as *mut u32).cast(),
+            &mut status_len,
+            null_mut(),
+        )
+    };
+    if queried == 0 {
+        return Err("Could not read HTTP status.".to_owned());
+    }
+    if status != 200 {
+        return Err(status_error(status));
+    }
+
+    let mut file = std::fs::File::create(dest)
+        .map_err(|e| format!("Could not write temporary update file: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut written = 0u64;
+    let mut chunk = [0u8; 65_536];
+    loop {
+        let mut read = 0u32;
+        if unsafe { WinHttpReadData(request.0, chunk.as_mut_ptr().cast(), chunk.len() as u32, &mut read) } == 0 {
+            return Err("Download interrupted while reading from GitHub Releases.".to_owned());
+        }
+        if read == 0 {
+            break;
+        }
+        let next = written.saturating_add(read as u64);
+        if next > expected_size {
+            return Err("Downloaded update exceeded expected size.".to_owned());
+        }
+        let slice = &chunk[..read as usize];
+        file.write_all(slice)
+            .map_err(|e| format!("Could not write update file: {e}"))?;
+        hasher.update(slice);
+        written = next;
+    }
+    file.flush()
+        .map_err(|e| format!("Could not finish writing update file: {e}"))?;
+    drop(file);
+
+    let digest = format!("{:x}", hasher.finalize());
+    if written != expected_size || digest != expected_sha256 {
+        return Err("Downloaded update failed checksum verification.".to_owned());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn download_raw(url: &str, dest: &Path, expected_size: u64, expected_sha256: &str) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+
+    let program = if cfg!(target_os = "macos") { "/usr/bin/curl" } else { "curl" };
+    let max_size = expected_size.to_string();
+    let agent = user_agent();
+    let output = Command::new(program)
+        .args([
+            // `-q` must be first so ~/.curlrc cannot alter flags or redirect policy.
+            "-q",
+            "--fail",
+            "--location",
+            "--silent",
+            "--show-error",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--max-time",
+            "300",
+            "--max-filesize",
+            &max_size,
+            "--user-agent",
+            &agent,
+            "--output",
+        ])
+        .arg(dest)
+        .arg(url)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|_| "Install curl to download updates.".to_owned())?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        let first = err.lines().next().unwrap_or("Could not download the update.").trim();
+        return Err(first.to_owned());
+    }
+    let (bytes, digest) = sha256_file(dest)?;
+    if bytes != expected_size || digest != expected_sha256 {
+        return Err("Downloaded update failed checksum verification.".to_owned());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -602,6 +1010,7 @@ mod tests {
             CheckResult::UpdateAvailable(Release {
                 version: Version::parse("0.1.3").unwrap(),
                 url: "https://github.com/Microck/enquadre/releases/tag/v0.1.3".into(),
+                manifest: None,
             })
         );
     }
@@ -622,6 +1031,7 @@ mod tests {
             CheckResult::UpdateAvailable(Release {
                 version: Version::parse("0.2.0").unwrap(),
                 url: RELEASES_URL.into(),
+                manifest: None,
             })
         );
 
@@ -660,6 +1070,7 @@ mod tests {
             CheckResult::UpdateAvailable(Release {
                 version: Version::parse("0.3.0").unwrap(),
                 url: "https://github.com/Microck/enquadre/releases/tag/v0.3.0".into(),
+                manifest: None,
             })
         );
 
@@ -721,6 +1132,125 @@ mod tests {
             .unwrap();
         assert_eq!(release.version, Version::parse("0.2.0").unwrap());
         assert_eq!(release.url, "https://github.com/Microck/enquadre/releases/tag/v0.2.0");
+        assert!(release.manifest.is_none());
+    }
+
+    #[test]
+    fn validates_download_urls_strictly() {
+        assert_eq!(
+            safe_download_url(
+                "https://github.com/Microck/enquadre/releases/download/v0.2.0/enquadre-0.2.0-macos-arm64.dmg"
+            ),
+            Some("https://github.com/Microck/enquadre/releases/download/v0.2.0/enquadre-0.2.0-macos-arm64.dmg")
+        );
+        assert!(safe_download_url("https://evil.example/enquadre.dmg").is_none());
+        assert!(safe_download_url("https://github.com/Microck/enquadre/releases/tag/v0.2.0").is_none());
+        assert!(safe_download_url("https://github.com/Microck/enquadre/releases/download/../../other/file").is_none());
+        assert!(safe_download_url("https://github.com/Microck/enquadre/releases/download/v0.2.0/%2e%2e/x").is_none());
+        assert!(safe_download_url("https://github.com/Microck/enquadre/releases/download/v0.2.0/a?foo=1").is_none());
+        assert!(safe_download_url("https://github.com/Microck/enquadre/releases/download/v0.2.0/a#frag").is_none());
+    }
+
+    #[test]
+    fn verifies_minisign_signed_sums_and_rejects_tampering_or_version_replay() {
+        // Test-only Ed25519 minisign public key and signatures generated over the fixture below.
+        const TEST_PUBKEY: &str = "RWQziiX0sWvZUbwdB26ZukvTWt5kLMhjO/fNGjBa5Vh4ZZ+9+MqBRo8P";
+        const SUMS: &str = concat!(
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  enquadre-0.2.0-linux-amd64.AppImage
+",
+            "a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3  enquadre-0.2.0-macos-arm64.dmg
+",
+            "b5bb9d8014a0f9b1d61e21e796d78dccdf1352f23cd32812f4850b878ae4944c  enquadre-0.2.0-windows-x64-Setup.exe
+",
+        );
+        const SIG_020: &str = concat!(
+            "untrusted comment: signature from minisign secret key
+",
+            "RUQziiX0sWvZUaOC4EtJJ7KMLVV8tj0I76tFjIjKViGW1/jWmXXfruL1h8bnC8GMaGc2zuBwsAajOSUMrpFvdMGX6Wq6hD2oJgk=
+",
+            "trusted comment: enquadre-release:v0.2.0
+",
+            "JAsTvYU7kh8ujFMSliAeKa/Cd73POqhKyQwXKnH+lOKFt/BElxwXNaOlTQaAqM0BLS1b1IcHhUD6tNSOO3lCCw==
+",
+        );
+        const SIG_019: &str = concat!(
+            "untrusted comment: signature from minisign secret key
+",
+            "RUQziiX0sWvZUaOC4EtJJ7KMLVV8tj0I76tFjIjKViGW1/jWmXXfruL1h8bnC8GMaGc2zuBwsAajOSUMrpFvdMGX6Wq6hD2oJgk=
+",
+            "trusted comment: enquadre-release:v0.1.9
+",
+            "E7URwvN249Z/bmvYO6ez4VV59WtxiTZeOYyWSvbZZsKdwpgzMUKgwXPU2/mRQZ1PhSXFTi0H+8+O44eRJGdkAQ==
+",
+        );
+
+        let v020 = Version::parse("0.2.0").unwrap();
+        let digest = verify_signed_sums(
+            TEST_PUBKEY,
+            &v020,
+            SUMS,
+            SIG_020,
+            "enquadre-0.2.0-macos-arm64.dmg",
+        )
+        .unwrap();
+        assert_eq!(digest, "a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3");
+
+        // Tampered checksum content must fail Ed25519 verification.
+        let tampered = SUMS.replace("a665a4", "000000");
+        assert!(
+            verify_signed_sums(TEST_PUBKEY, &v020, &tampered, SIG_020, "enquadre-0.2.0-macos-arm64.dmg").is_err()
+        );
+
+        // Signature from an older version must be rejected when claiming v0.2.0 (anti-rollback).
+        assert!(
+            verify_signed_sums(TEST_PUBKEY, &v020, SUMS, SIG_019, "enquadre-0.2.0-macos-arm64.dmg").is_err()
+        );
+
+        // Missing asset name must fail.
+        assert!(
+            verify_signed_sums(TEST_PUBKEY, &v020, SUMS, SIG_020, "enquadre-0.2.0-linux-arm64.tar.xz").is_err()
+        );
+
+        // Parsing latest.json with signed manifest keeps only valid download assets.
+        let payload = serde_json::json!({
+            "tag_name": "v0.2.0",
+            "html_url": "https://github.com/Microck/enquadre/releases/tag/v0.2.0",
+            "sha256sums": SUMS,
+            "sha256sums_sig": SIG_020,
+            "assets": {
+                "enquadre-0.2.0-macos-arm64.dmg": {
+                    "url": "https://github.com/Microck/enquadre/releases/download/v0.2.0/enquadre-0.2.0-macos-arm64.dmg",
+                    "size": 2_040_288
+                },
+                "evil.dmg": {
+                    "url": "https://evil.example/evil.dmg",
+                    "size": 100
+                }
+            }
+        })
+        .to_string();
+        let release = parse_latest_release(&payload).unwrap().unwrap();
+        let manifest = release.manifest.expect("signed manifest parsed");
+        assert_eq!(manifest.assets.len(), 1);
+        assert_eq!(manifest.assets[0].name, "enquadre-0.2.0-macos-arm64.dmg");
+    }
+
+    #[test]
+    fn lookup_sha256_rejects_conflicting_duplicate_entries() {
+        let dup = concat!(
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  foo.bin
+",
+            "a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3  foo.bin
+",
+        );
+        assert!(lookup_sha256(dup, "foo.bin").is_err());
+
+        let binary_mode = "A665A45920422F9D417E4867EFDC4FB8A04A1F3FFF1FA07E998E86F7F7A27AE3 *foo.bin
+";
+        assert_eq!(
+            lookup_sha256(binary_mode, "foo.bin").unwrap(),
+            "a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3"
+        );
     }
 }
 

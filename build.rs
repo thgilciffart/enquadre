@@ -34,6 +34,27 @@ fn main() {
         write_asset(format!("{weight}.delta"), &delta);
     }
 
+    println!("cargo:rerun-if-env-changed=ENQUADRE_UPDATE_PUBKEY");
+    println!("cargo:rerun-if-changed=packaging/update.pub");
+    let update_pubkey = std::env::var("ENQUADRE_UPDATE_PUBKEY")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::fs::read_to_string("packaging/update.pub").ok().and_then(|text| {
+                text.lines()
+                    .map(str::trim)
+                    .find(|line| {
+                        !line.is_empty()
+                            && !line.starts_with('#')
+                            && !line.starts_with("untrusted comment:")
+                    })
+                    .map(str::to_owned)
+            })
+        })
+        .unwrap_or_default();
+    println!("cargo:rustc-env=ENQUADRE_EMBEDDED_UPDATE_PUBKEY={update_pubkey}");
+
     // SVGs share tags and attributes, so compress them together while preserving every byte.
     println!("cargo:rerun-if-changed=assets/icons");
     let mut paths: Vec<_> = std::fs::read_dir("assets/icons")

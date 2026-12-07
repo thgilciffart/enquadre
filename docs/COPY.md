@@ -122,7 +122,7 @@ Prose and subheadlines below use natural, complete sentences and avoid staccato 
 
 - **Heading:** Why it idles at 1.2 MiB
 - **Body:** Most screenshot tools start simple and slowly absorb screen recorders, cloud drives, accounts, and background services that sit in RAM all day. Enquadre keeps the tray in plain native code with no UI framework loaded, which is how it idles at 1.2 MiB on Windows. The editor runs in a separate process and exits the moment you close it, leaving nothing behind in memory.
-- **Offline note:** Everything stays on your machine with no account and no telemetry. Direct installs check enquadre.micr.dev for a new release once a day and only tell you when a new version is out, while package-manager installs skip update checks completely. If you want uploads, plug in your own after-capture command.
+- **Offline note:** Everything stays on your machine with no account and no telemetry. Direct installs check enquadre.micr.dev once a day and install signed updates in place only when you choose to update, while package-manager installs skip update checks completely. If you want uploads, plug in your own after-capture command.
 
 ### Scope and updates promise section
 

@@ -226,6 +226,116 @@ pub fn detect_install_method(platform: Platform, exe: &Path, ctx: &InstallContex
     }
 }
 
+/// Release package format eligible for in-place updates on direct installs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdatePackage {
+    WindowsInstaller { arch: &'static str },
+    WindowsPortable { arch: &'static str },
+    MacOsDmg { arch: &'static str },
+    LinuxAppImage { arch: &'static str },
+    LinuxTarball { arch: &'static str },
+}
+
+impl UpdatePackage {
+    /// Exact release asset filename produced by `.github/workflows/release.yml`.
+    pub fn asset_name(self, version: &super::Version) -> String {
+        match self {
+            Self::WindowsInstaller { arch } => format!("enquadre-{version}-windows-{arch}-Setup.exe"),
+            Self::WindowsPortable { arch } => format!("enquadre-{version}-windows-{arch}-portable.zip"),
+            Self::MacOsDmg { arch } => format!("enquadre-{version}-macos-{arch}.dmg"),
+            Self::LinuxAppImage { arch } => format!("enquadre-{version}-linux-{arch}.AppImage"),
+            Self::LinuxTarball { arch } => format!("enquadre-{version}-linux-{arch}.tar.xz"),
+        }
+    }
+}
+
+/// Returns the enclosing `*.app` bundle for `.../Foo.app/Contents/MacOS/Foo`.
+pub fn macos_app_bundle(exe: &Path) -> Option<PathBuf> {
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name().and_then(|n| n.to_str()) != Some("Contents") {
+        return None;
+    }
+    let bundle = contents_dir.parent()?;
+    if bundle.extension().and_then(|ext| ext.to_str()) != Some("app") {
+        return None;
+    }
+    Some(bundle.to_path_buf())
+}
+
+/// True when macOS launched the bundle from a read-only App Translocation mount.
+pub fn is_app_translocated(path: &Path) -> bool {
+    normalize_path(path).contains("/AppTranslocation/")
+}
+
+/// Pure selection of the matching release package for an in-place update.
+pub fn detect_update_package(
+    platform: Platform,
+    rust_arch: &str,
+    method: InstallMethod,
+    exe: &Path,
+    has_windows_uninstaller: bool,
+) -> Option<UpdatePackage> {
+    if method.is_managed() {
+        return None;
+    }
+    match platform {
+        Platform::Windows => {
+            let arch = match rust_arch {
+                "x86_64" => "x64",
+                "aarch64" => "arm64",
+                _ => return None,
+            };
+            Some(if has_windows_uninstaller {
+                UpdatePackage::WindowsInstaller { arch }
+            } else {
+                UpdatePackage::WindowsPortable { arch }
+            })
+        }
+        Platform::MacOs => {
+            let arch = match rust_arch {
+                "aarch64" => "arm64",
+                "x86_64" => "x64",
+                _ => return None,
+            };
+            let bundle = macos_app_bundle(exe)?;
+            if is_app_translocated(&bundle) {
+                return None;
+            }
+            Some(UpdatePackage::MacOsDmg { arch })
+        }
+        Platform::Linux => {
+            let arch = match rust_arch {
+                "x86_64" => "amd64",
+                "aarch64" => "arm64",
+                _ => return None,
+            };
+            Some(if method == InstallMethod::AppImage {
+                UpdatePackage::LinuxAppImage { arch }
+            } else {
+                UpdatePackage::LinuxTarball { arch }
+            })
+        }
+    }
+}
+
+/// Detects the release package matching this running installation, or `None` for managed builds,
+/// unsupported architectures, or macOS copies outside a writable app bundle.
+pub fn update_package() -> Option<UpdatePackage> {
+    let exe = std::env::current_exe().ok()?;
+    let has_uninstaller = exe.parent().is_some_and(|dir| dir.join("Uninstall.exe").is_file());
+    detect_update_package(
+        Platform::current(),
+        std::env::consts::ARCH,
+        install_method(),
+        &exe,
+        has_uninstaller,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
